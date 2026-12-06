@@ -1,0 +1,3 @@
+# The backend uses only the Python 3.11+ standard library:
+# http.server, sqlite3, fractions, json, argparse, unittest.
+# No third-party packages are required.

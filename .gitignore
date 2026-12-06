@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local SQLite databases and WAL/SHM files
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
