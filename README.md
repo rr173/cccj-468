@@ -271,6 +271,108 @@ python3 examples/cross_campus_http_demo.py --base-url http://127.0.0.1:8000 --on
 
 对应单元/HTTP 测试见 `tests/test_circulation.py`（15 个用例，覆盖时钟、登记幂等与旧入口隔离、班车校验、容量绕车、晚签收阻断与恢复、过期/取消重排、同实体时段冲突、校准降格与恢复、重启续办、并发重复确认单赢家）。
 
+### 13. 遗失追索：部分归还接回与多校区线索认领
+
+跨校借出的砝码有时只还回一部分，别的校区又可能拾到编号模糊的砝码。在第 8–12 节的预约/班车体系之上新增一套**遗失登记 → 待辨认报告 → 最大匹配强制认领 → 找回入库**子系统，全部新表随 `LabService` 初始化自动创建，旧库的位置流水表会在启动时幂等迁移（扩展 `lost/recovered` 事件种类），重启后继续办理。
+
+#### 13.1 遗失登记（先接回确实归还的实体）
+
+- 只有 `picked_up` 的跨校预约、且当前整数分钟时钟 `>= reservation.end_minute` 时，才能对该预约办理**一次**遗失登记：`POST /api/loss-cases`。
+- 请求给出原预约与两组实体：`returned_asset_ids`（库管确实接回的）和 `lost_asset_ids`（遗失的）。两组互不重叠，**并集必须恰好等于原实领清单** `reservation_pickup_items`，且遗失组非空；否则 `400 loss-partition-mismatch`（响应列出 `pickup_asset_ids / overlap / missing / ...`）或 `400 loss-group-empty`。
+- 同一预约重复登记返回 `409 loss-case-exists`；已 `completed/cancelled/expired` 或没有实领记录的预约返回 `409 loss-registration-requires-pickup`；未到结束分钟返回 `409 loss-before-end`。
+- 登记在一个 `BEGIN IMMEDIATE` 事务内完成：
+  - **已归还组**每件写一条 `returned` 位置流水（校区=预约使用/归还校区，分钟=当前时钟，`detail.loss_case_id` 关联），并写入 `loss_case_returned_items`。这些实体立即成为该校区的在库实体，规划器的初始位置取到 `campus`，可被新预约/装车/实领直接使用——与普通整组归还后的周转状态完全一致。
+  - **遗失组**每件写一条 `loss_items`（`status=open`，永久保留 `reservation_id`、`class_id`、原校区与遗失单）和一条 `lost` 位置流水。`_initial_state` 对存在未结 `loss_items` 的实体直接返回 `blocked(lost-unresolved)`，因此它不会进入任何 `plan_legs`，不能被装车确认（默认清单按最新流水判定在库，`lost` 不算在库；显式清单又必须来自现行安排）、不能被新预约兑现（订单重保为 `waiting/asset-blocked`），`pickup` 还有 `409 asset-lost-unresolved` 兜底。
+  - 预约仍保持 `picked_up` 且原实领记录不动，但 `return_reservation` 检测到遗失单即 `409 reservation-in-loss-processing`——进入遗失处置的预约不再办理普通整组归还；未办遗失登记的预约仍走原流程（既有测试全部不变）。
+  - 事务末尾触发一次全量重保：遗失单关联的旧预约不再作为锁定承诺参与规划，于是已归还子集立刻释放、遗失子集继续阻断。
+- 遗失单 `loss_cases.status` 为 `open`；当单内最后一件遗失被认领结清时自动置 `closed` 并记录 `closed_at_minute`——“一单中尚有遗失时保持可查，全部找回后显示办结”。
+
+#### 13.2 拾获报告与非空候选
+
+拾获校区为**每件独立保管的待辨认实物**登记一张报告：`POST /api/found-reports`
+
+```json
+{
+  "report_id": "RPT-CC-01",
+  "campus_id": "CC",
+  "note": "编号磨花，可能是 WLA 或 WLB",
+  "candidates": [
+    {"reservation_id": "RES-LOAN", "asset_id": "WLA"},
+    {"reservation_id": "RES-LOAN", "asset_id": "WLB"}
+  ]
+}
+```
+
+- 报告编号可自备（缺省自动生成 `RPT-xxxx`）；`campus_id` 必须是已存在校区；`candidates` 非空，每项用 `loss_item_id` 或 `(reservation_id, asset_id)` 标识一笔**仍未结**的遗失。候选指向已结清/不存在的遗失分别返回 `409 candidate-loss-not-open` / `404 not_found`；同一报告内重复候选返回 `400 duplicate-candidate`。
+- 每份报告代表一件实物，因此候选是“这件实物可能是哪笔遗失”的互斥身份；不同报告可以共享同一候选（这正是歧义来源）。
+- 报告状态：`active`（待辨认，参与匹配）→ `withdrawn`（库管 `POST /api/found-reports/{id}/withdraw` 撤回，可带 `reason`）或 `claimed`（确认认领成功）。撤回只能对 `active` 报告：重复撤回 `409 report-already-withdrawn`，已认领报告 `409 report-already-claimed`（仍可 `GET` 查询，但其已结候选/整份报告不再参与匹配）。
+
+#### 13.3 最大匹配与“每次都同一笔”的强制认领
+
+`GET /api/loss/matching` 在**同一个读视图**里汇总当前所有 `active` 报告及其候选中仍 `open` 的遗失项（已结候选自动剔除），构造二分图（左=报告，右=遗失项，边=候选），用确定性 Kuhn 增广路求最大匹配基数 `K`，然后对每条边 `(报告 r, 遗失 l)` 做删边检验：
+
+```text
+max_matching(G − edge(r,l)) == K − 1
+```
+
+当且仅当删掉该边后最大匹配少 1，说明**每一个基数为 K 的最大分配都包含这条边**——即该报告在所有“同时匹配最多报告”的分配中都匹配到同一笔遗失。这样的边构成 `forced_claims`，每份至多一条，报告响应里给出 `confirmable` 与 `forced_loss_item_id`。
+
+题设例题的判定结果：
+
+```text
+RPT-CC（甲校报告）候选 {A, B}，RPT-CD（乙校报告）候选 {A}
+K = 2，唯一满配：RPT-CC → B，RPT-CD → A
+```
+
+只有强制结论允许确认。`POST /api/found-reports/{report_id}/confirm-claim`  body 提交预期遗失项（`{"loss_item_id": 12}` 或 `{"reservation_id":"RES-LOAN","asset_id":"WLA"}`），服务端在**同一个 `BEGIN IMMEDIATE` 写事务内**重建当前匹配并重新判定：
+
+- 提交项必须是该报告的当前候选、仍 `open`，且等于强制项；否则 `409 claim-not-determinable`，响应 `details` 带当前 `max_matching_size`、该报告的候选分析与全部 `forced_claims`。**候选不唯一或线索已变化时不写任何状态、不移动任何实体**（事务回滚）。
+- 判定通过才：把 `loss_items` 置 `recovered`（记录报告、拾获/入库校区、当前分钟）；把报告置 `claimed` 并记录 `claimed_loss_item_id`；为该实体追加一条 `recovered` 位置流水，`campus_id = 拾获报告校区`、`minute = 当前时钟`——**按当前分钟把已找回实体放回拾获校区的周转库存**，随后触发全量重保，该实体即可在新校区被规划/装车/领用。
+- 若该遗失单全部项已找回，遗失单置 `closed`。响应同时返回 `report`、`claim`、最新 `loss_case`、`matching` 与重保摘要。
+- 重复确认同一报告得到 `409 report-already-claimed`；并发的重复确认在写锁上串行，只有一个赢家，`recovered` 流水与入库恰好一次（有部分唯一索引 `ux_loss_items_open_asset` 兜底“同一实体至多一笔 open 遗失”）。
+- **同一实体以后在新预约中再次遗失**会产生新的 `loss_items` 行（旧行已是 `recovered`，部分唯一索引允许）；旧报告是 `claimed` 状态、其候选指向旧遗失项，不能用于认领新的一单（返回 `report-already-claimed`），新遗失需要新报告与新一轮匹配。
+
+所有写操作（报告登记/撤回/认领、遗失登记）与既有装车确认、整车签收、预约领还、时钟推进、重保都走同一套 SQLite 写事务与 `busy_timeout`，并发请求的结果等价于某个串行办理顺序；重复请求不会重复归还或重复入库。状态全部落库，进程重启后 `LabService` 重新初始化即可继续（`tests/test_loss.py` 含中途重启与并发用例，示例脚本也在情节中真实重启一次 HTTP 服务）。
+
+#### 13.4 遗失追索查询入口
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/loss-cases` | 对已实领且到结束分钟的预约登记一次遗失（归还组+遗失组精确覆盖实领清单） |
+| `GET /api/loss-cases` | 遗失单列表，可按 `status=open\|closed`、`reservation_id`、`campus_id`、`class_id` 过滤 |
+| `GET /api/loss-cases/{id}` | 遗失单详情：两组实体、每件遗失项状态与找回去向、未结/已找回计数 |
+| `GET /api/loss-items` | 遗失项明细；`?status=open\|recovered`、`?open=true`、`?reservation_id=`、`?asset_id=` |
+| `GET /api/loss/matching` | 当前全部报告的最大匹配分析与 `forced_claims`（库管可确认的认领） |
+| `GET /api/loss/overview` | 时钟、遗失单/遗失项/报告计数 + 匹配分析一屏总览 |
+| `POST /api/found-reports` | 拾获校区为一件待辨认实物登记报告与非空候选 |
+| `GET /api/found-reports` | 报告列表（`status`、`campus_id` 过滤），候选带 `valid/forced` 与报告 `confirmable` |
+| `GET /api/found-reports/{id}` | 报告详情（含认领结果 `claim`） |
+| `POST /api/found-reports/{id}/withdraw`（别名 `/cancel`） | 撤回待辨认报告 |
+| `POST /api/found-reports/{id}/confirm-claim`（别名 `/claim`、`/confirm`） | 提交预期遗失项，按当时线索重新判定并结清认领、找回入库 |
+
+实体位置查询 `GET /api/assets/{asset_id}/location` 的流水新增 `lost`（视图 `kind=lost`，`status_hint=declared-lost-unresolved`，附 `loss_case_id/loss_item_id`）与 `recovered`（视图仍为 `at_campus`，`status_hint=recovered-to-circulation`，校区即找回入库校区）两种事件。
+
+#### 13.5 可复跑示例
+
+```bash
+# 一键跑完整遗失追索 HTTP 示例（进程内真实 HTTP 服务，跑完输出全部断言；默认 8012）
+./scripts/run_loss_tracing_demo.sh
+# 或直接
+python3 examples/loss_tracing_http_demo.py --once
+
+# 保留服务手工 curl（库 data/loss_tracing_demo.db，端口 8012）
+python3 examples/loss_tracing_http_demo.py
+# 对接已启动的后端
+python3 examples/loss_tracing_http_demo.py --base-url http://127.0.0.1:8000 --once
+```
+
+示例固定时间线并带断言，完整演示：
+
+1. **同单已归还实体继续周转**：`RES-LOAN`（WLA/WLB/WLC，甲→乙班车送达，[30,60) 实领）在分钟 60 登记遗失，WLC 归入已归还组留在乙校区；它先被 `RES-REUSE-1`（[70,95) 同校区）领用归还，再搭 `BUS-BACK`（乙→甲 105→115）被 `RES-REUSE-2`（甲 [125,145)）领用并在 145 归还，最终回到甲总库库存；同单 WLA/WLB 使含该配组的 `RES-BLOCK` 变为 `waiting/asset-blocked`。
+2. **两校区线索共同确定归还地点**：分钟 150 丙校 `RPT-CC-01` 候选 {WLA, WLB}，单独存在时确认 WLA 被拒；分钟 152 丁校 `RPT-CD-01` 仅候选 WLA；匹配给出强制分配（丁→WLA、丙→WLB）；脚本在分钟 152 后**重启服务**验证持久化，随后在 155 分别确认：WLA 入丁校区、WLB 入丙校区，遗失单办结，并校验重复确认只产生一条入库流水。
+
+对应测试见 `tests/test_loss.py`（14 个用例：分组校验与流水、归还实体周转与遗失阻断、背靠背订单降级、A/B 强制匹配引擎、撤回与已认领不可撤、候选必须未结、再次遗失旧报告失效、5 线程并发认领/重复登记单赢家、重启续办、HTTP 全流程与错误形状）。
+
 ## HTTP API
 
 所有请求/响应均为 JSON。错误形状统一为：
@@ -315,8 +417,13 @@ python3 examples/cross_campus_http_demo.py --base-url http://127.0.0.1:8000 --on
 | 装车确认 | `POST /api/shuttles/{id}/confirm-loading` | 出发分钟确认一次实装在库清单 |
 | 整车签收 | `POST /api/shuttles/{id}/sign`（`/sign-receipt`） | 不早于计划到达的目的校区签收 |
 | 跨校预约 | `GET/POST /api/reservations`，`GET /api/reservations/{id}` | 已签发配组的校区实验时段与重保状态 |
-| 预约交接 | `POST /api/reservations/{id}/cancel\|pickup\|return` | 取消/开始分钟整组实领/结束后整组实还 |
+| 预约交接 | `POST /api/reservations/{id}/cancel\|pickup\|return` | 取消/开始分钟整组实领/结束后整组实还（已办遗失登记的预约禁止整组归还） |
 | 手动重排 | `POST /api/circulation/replan` | 按接单顺序重新保住整单 |
+| 遗失登记 | `POST /api/loss-cases`，`GET /api/loss-cases[/{id}]` | 已实领预约的归还组+遗失组精确覆盖实领清单，一次登记 |
+| 遗失未结项 | `GET /api/loss-items?status=open`（可按预约/实体过滤） | 每件遗失保留原预约与领用班级，结清前阻断周转 |
+| 线索匹配 | `GET /api/loss/matching`，`GET /api/loss/overview` | 全部报告的最大匹配与“每次同一笔”的强制认领 |
+| 拾获报告 | `GET/POST /api/found-reports`，`GET /api/found-reports/{id}` | 每件待辨认实物一张报告 + 非空候选 |
+| 报告撤回/认领 | `POST /api/found-reports/{id}/withdraw`、`/confirm-claim`（别名 `/cancel`、`/claim`） | 撤回线索；按当时匹配重新判定后结清遗失并把实体入拾获校区库存 |
 
 常用查询参数：
 
@@ -492,15 +599,17 @@ weight_lab/
   db.py                 # SQLite schema、连接和事务（含跨校周转全部表）
   planner.py            # 时间展开路由枚举 + 共享容量 CSP + 接单顺序贪心判定
   circulation.py        # CirculationMixin：时钟/校区/登记/班车/预约/领还/重保/位置
-  service.py            # 全部原有业务规则、事务、快照、审计、库存（组合 CirculationMixin）
+  loss.py               # LossMixin：遗失单/遗失项/拾获报告/最大匹配强制认领/找回入库
+  service.py            # 全部原有业务规则、事务、快照、审计、库存（组合 Circulation/Loss Mixin）
   api.py                # stdlib HTTP 路由和 JSON 错误处理
   cli.py                # 本地命令行入口
   demo.py               # 可重复教学示例和冲突演示
   __main__.py           # python -m weight_lab
 examples/seed_demo.py   # 原教学示例播种脚本
 examples/cross_campus_http_demo.py  # 跨校班车绕车 + 晚签收接续的可复跑 HTTP 示例
-scripts/                # 测试与演示启动脚本（含 run_cross_campus_demo.sh）
-tests/                  # solver、service、HTTP API 与跨校周转测试
+examples/loss_tracing_http_demo.py  # 遗失部分归还继续周转 + 两校线索强制认领的可复跑 HTTP 示例
+scripts/                # 测试与演示启动脚本（含 run_cross_campus_demo.sh、run_loss_tracing_demo.sh）
+tests/                  # solver、service、HTTP API、跨校周转与遗失追索测试
 ```
 
 ## 验证
@@ -528,10 +637,22 @@ tests/                  # solver、service、HTTP API 与跨校周转测试
 - 校准停用降格预约且不改实物位置，恢复资格后旧单重新保住并可实领；
 - 重启后续办、5 线程并发重复确认只有一个赢家、新 HTTP 路由端到端流程。
 
+遗失追索测试（`tests/test_loss.py`，14 个用例）额外覆盖：
+
+- 遗失分组校验（空遗失组、缺件、重叠、非实领实体）、一次登记闸门、重复登记 409、普通整组归还被 `reservation-in-loss-processing` 拒绝、原实领记录不变；
+- 已归还实体在归还校区立即被新预约领用/归还并可再搭班车回原校区，未结遗失物阻断新预约兑现并使同配组背靠背旧单降级；
+- 最大匹配强制判定引擎（A/B 例题、单报告歧义、共享候选竞争）与 HTTP 端到端认领；
+- 歧义/错配确认不改归属位置、确认成功才结清并按当前分钟入拾获校区库存、重复确认单赢家与单条 recovered 流水、遗失单全部找回后办结；
+- 报告撤回后退出匹配且不可确认、已认领报告不可撤回、候选必须指向未结遗失；
+- 同一实体再次遗失生成新遗失项，旧已认领报告不能认领新单；
+- 5 线程并发认领/并发遗失登记各只有一个赢家；中途重启后匹配与办理可继续；旧版数据库位置流水表的幂等迁移。
+
 运行：
 
 ```bash
 ./scripts/test.sh
 python3 -m unittest discover -s tests -v
 python3 examples/cross_campus_http_demo.py --once   # 跨校周转可复跑示例（带断言）
+python3 examples/loss_tracing_http_demo.py --once   # 遗失追索可复跑示例（带断言，含中途重启）
+./scripts/run_loss_tracing_demo.sh                  # 同上的脚本入口（默认 8012 / data/loss_tracing_demo.db）
 ```

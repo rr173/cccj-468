@@ -485,7 +485,7 @@ class CirculationMixin:
                 event = self._latest_event(conn, aid)
                 physically_here = (
                     event is not None
-                    and event["kind"] in ("registered", "signed", "returned")
+                    and event["kind"] in ("registered", "signed", "returned", "recovered")
                     and event["campus_id"] == shuttle["origin_campus_id"]
                 )
                 if physically_here:
@@ -702,6 +702,25 @@ class CirculationMixin:
         ).fetchone()
 
     def _initial_state(self, conn: Any, asset_id: str, now: int) -> InitialState:
+        # An unresolved loss record is the strongest block: the entity cannot
+        # be routed, loaded or used by any reservation until a forced claim
+        # settles it and writes a 'recovered' location event.
+        open_loss = conn.execute(
+            """
+            SELECT id, loss_case_id, reservation_id
+              FROM loss_items
+             WHERE asset_id=? AND status='open'
+             ORDER BY id DESC LIMIT 1
+            """,
+            (asset_id,),
+        ).fetchone()
+        if open_loss is not None:
+            return InitialState(
+                "blocked", reason="lost-unresolved",
+                detail={"loss_item_id": open_loss["id"],
+                        "loss_case_id": open_loss["loss_case_id"],
+                        "reservation_id": open_loss["reservation_id"]},
+            )
         event = self._latest_event(conn, asset_id)
         if event is None:
             reg = conn.execute(
@@ -711,8 +730,13 @@ class CirculationMixin:
                 return InitialState("campus", reg["start_campus_id"], reg["registered_at_minute"])
             return InitialState("blocked", reason="not-in-circulation")
         kind = event["kind"]
-        if kind in ("registered", "signed", "returned"):
+        if kind in ("registered", "signed", "returned", "recovered"):
             return InitialState("campus", event["campus_id"], int(event["minute"]))
+        if kind == "lost":
+            return InitialState(
+                "blocked", reason="lost-unresolved",
+                detail={"reservation_id": event["reservation_id"]},
+            )
         if kind == "loaded":
             shuttle = conn.execute("SELECT * FROM shuttles WHERE id=?",
                                    (event["shuttle_id"],)).fetchone()
@@ -767,8 +791,10 @@ class CirculationMixin:
                 "registered": "at_campus",
                 "signed": "at_campus",
                 "returned": "at_campus",
+                "recovered": "at_campus",
                 "loaded": "in_transit",
                 "picked_up": "in_use",
+                "lost": "lost",
             }[kind],
             "since_minute": int(event["minute"]),
             "campus_id": event["campus_id"],
@@ -811,6 +837,22 @@ class CirculationMixin:
                     location["status_hint"] = "usage-ended-awaiting-return"
                 else:
                     location["status_hint"] = "in-use"
+        if kind == "lost":
+            location["status_hint"] = "declared-lost-unresolved"
+            open_loss = conn.execute(
+                """
+                SELECT li.id AS loss_item_id, li.loss_case_id AS loss_case_id
+                  FROM loss_items li
+                 WHERE li.asset_id=? AND li.status='open'
+                 ORDER BY li.id DESC LIMIT 1
+                """,
+                (asset_id,),
+            ).fetchone()
+            if open_loss:
+                location["loss_item_id"] = open_loss["loss_item_id"]
+                location["loss_case_id"] = open_loss["loss_case_id"]
+        if kind == "recovered":
+            location["status_hint"] = "recovered-to-circulation"
         view["location"] = location
         timeline = conn.execute(
             """
@@ -933,6 +975,30 @@ class CirculationMixin:
             asset_views.append({"asset_id": aid, "location": view["location"]})
         reservation["asset_locations"] = asset_views
 
+        loss_case_row = conn.execute(
+            "SELECT id, status, registered_at_minute, closed_at_minute "
+            "FROM loss_cases WHERE reservation_id=?",
+            (reservation["id"],),
+        ).fetchone()
+        if loss_case_row is not None:
+            item_counts = conn.execute(
+                "SELECT status, COUNT(*) AS c FROM loss_items "
+                "WHERE loss_case_id=? GROUP BY status",
+                (loss_case_row["id"],),
+            ).fetchall()
+            counts = {row["status"]: int(row["c"]) for row in item_counts}
+            reservation["loss_case"] = {
+                "id": loss_case_row["id"],
+                "status": loss_case_row["status"],
+                "registered_at_minute": loss_case_row["registered_at_minute"],
+                "closed_at_minute": loss_case_row["closed_at_minute"],
+                "open_item_count": counts.get("open", 0),
+                "recovered_item_count": counts.get("recovered", 0),
+                "detail_path": f"/api/loss-cases/{loss_case_row['id']}",
+            }
+        else:
+            reservation["loss_case"] = None
+
         status = reservation["status"]
         reservation["selected"] = status in ("confirmed", "picked_up")
         reservation["lifecycle"] = status
@@ -1046,12 +1112,32 @@ class CirculationMixin:
                     details={"combination_id": row["combination_id"], "reason": qreason},
                 )
             asset_ids = self._combo_asset_ids(conn, row["combination_id"])
+            if asset_ids:
+                placeholders = ",".join("?" for _ in asset_ids)
+                lost_open = [
+                    r["asset_id"]
+                    for r in conn.execute(
+                        f"""
+                        SELECT asset_id FROM loss_items
+                         WHERE status='open' AND asset_id IN ({placeholders})
+                         ORDER BY id
+                        """,
+                        asset_ids,
+                    ).fetchall()
+                ]
+                if lost_open:
+                    raise ConflictError(
+                        "配组中存在已登记但尚未查清找回的遗失实体，不能整组实领；"
+                        "须先通过多校区拾获报告认领结清",
+                        code="asset-lost-unresolved",
+                        details={"reservation_id": rid, "lost_asset_ids": lost_open},
+                    )
             missing: list[dict[str, Any]] = []
             for aid in asset_ids:
                 event = self._latest_event(conn, aid)
                 arrived = (
                     event is not None
-                    and event["kind"] in ("registered", "signed", "returned")
+                    and event["kind"] in ("registered", "signed", "returned", "recovered")
                     and event["campus_id"] == row["campus_id"]
                 )
                 if not arrived:
@@ -1107,6 +1193,18 @@ class CirculationMixin:
             if not row:
                 raise NotFoundError("预约", reservation_id)
             rid = row["id"]
+            loss_case = conn.execute(
+                "SELECT id, status FROM loss_cases WHERE reservation_id=?", (rid,)
+            ).fetchone()
+            if loss_case is not None:
+                raise ConflictError(
+                    "该预约已办理遗失登记并进入遗失处置，不再办理普通整组归还；"
+                    "已归还实体已在归还校区入周转，遗失项请通过拾获报告认领结清",
+                    code="reservation-in-loss-processing",
+                    details={"reservation_id": rid,
+                             "loss_case_id": loss_case["id"],
+                             "loss_case_status": loss_case["status"]},
+                )
             if row["status"] == "completed":
                 raise ConflictError("该预约已经整组实还，不能重复归还",
                                     code="reservation-already-returned")
@@ -1227,7 +1325,19 @@ class CirculationMixin:
         }
 
         active = [r for r in rows if r["status"] in ("waiting", "confirmed")]
-        locked = [r for r in rows if r["status"] == "picked_up"]
+        # A reservation that went through loss registration is no longer a
+        # whole-group commitment: the returned subset was released by
+        # 'returned' ledger events and the lost subset stays blocked via
+        # open loss_items (see _initial_state).  Its past usage task must not
+        # keep blocking later orders for the returned entities.
+        loss_reservation_ids = {
+            row["reservation_id"]
+            for row in conn.execute("SELECT reservation_id FROM loss_cases").fetchall()
+        }
+        locked = [
+            r for r in rows
+            if r["status"] == "picked_up" and r["id"] not in loss_reservation_ids
+        ]
 
         selected: list[Any] = []
         decisions: dict[str, dict[str, Any]] = {}

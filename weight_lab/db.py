@@ -339,7 +339,7 @@ CREATE TABLE IF NOT EXISTS asset_location_events (
     minute          INTEGER NOT NULL,
     kind            TEXT NOT NULL
                     CHECK (kind IN ('registered', 'loaded', 'signed',
-                                    'picked_up', 'returned')),
+                                    'picked_up', 'returned', 'lost', 'recovered')),
     campus_id       TEXT REFERENCES campuses(id) ON DELETE RESTRICT,
     shuttle_id      TEXT REFERENCES shuttles(id) ON DELETE RESTRICT,
     reservation_id  TEXT REFERENCES reservations(id) ON DELETE RESTRICT,
@@ -365,6 +365,114 @@ CREATE TABLE IF NOT EXISTS plan_legs (
 
 CREATE INDEX IF NOT EXISTS idx_plan_legs_shuttle ON plan_legs(shuttle_id);
 CREATE INDEX IF NOT EXISTS idx_plan_legs_reservation ON plan_legs(reservation_id);
+
+-- ======================================================================
+-- Loss tracing: partial return registrations, unresolved loss items and
+-- campus found-item reports with ambiguity matching / forced claims
+-- ======================================================================
+
+-- One loss registration per picked-up reservation: the keeper splits the
+-- original pickup manifest into the actually returned subset (kept at the
+-- use campus) and the non-empty lost subset.
+CREATE TABLE IF NOT EXISTS loss_cases (
+    id                     TEXT PRIMARY KEY,
+    reservation_id         TEXT NOT NULL UNIQUE REFERENCES reservations(id) ON DELETE RESTRICT,
+    class_id               TEXT NOT NULL REFERENCES classes(id) ON DELETE RESTRICT,
+    campus_id              TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    status                 TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    registered_at_minute   INTEGER NOT NULL CHECK (registered_at_minute >= 0),
+    registered_at          TEXT NOT NULL,
+    closed_at_minute       INTEGER,
+    closed_at              TEXT,
+    note                   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_loss_cases_status ON loss_cases(status);
+CREATE INDEX IF NOT EXISTS idx_loss_cases_reservation ON loss_cases(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_loss_cases_campus ON loss_cases(campus_id);
+CREATE INDEX IF NOT EXISTS idx_loss_cases_class ON loss_cases(class_id);
+
+-- Entities the keeper actually handed back at the loss registration.
+-- Their 'returned' location events put them straight back into the campus
+-- circulation pool; this table keeps the partition of the original manifest.
+CREATE TABLE IF NOT EXISTS loss_case_returned_items (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    loss_case_id    TEXT NOT NULL REFERENCES loss_cases(id) ON DELETE CASCADE,
+    asset_id        TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    UNIQUE (loss_case_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lcri_case ON loss_case_returned_items(loss_case_id);
+CREATE INDEX IF NOT EXISTS idx_lcri_asset ON loss_case_returned_items(asset_id);
+
+-- One unresolved (or recovered) loss per reservation/entity.  Each open row
+-- keeps the original reservation and borrowing class record and blocks the
+-- entity from loading / pickup / fulfilling any reservation until a forced
+-- found-report claim settles it.
+CREATE TABLE IF NOT EXISTS loss_items (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    loss_case_id           TEXT NOT NULL REFERENCES loss_cases(id) ON DELETE CASCADE,
+    reservation_id         TEXT NOT NULL REFERENCES reservations(id) ON DELETE RESTRICT,
+    class_id               TEXT NOT NULL REFERENCES classes(id) ON DELETE RESTRICT,
+    campus_id              TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    asset_id               TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    status                 TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'recovered')),
+    registered_at_minute   INTEGER NOT NULL,
+    registered_at          TEXT NOT NULL,
+    recovered_report_id    TEXT,
+    recovered_campus_id    TEXT REFERENCES campuses(id) ON DELETE RESTRICT,
+    recovered_at_minute    INTEGER,
+    recovered_at           TEXT,
+    note                   TEXT,
+    UNIQUE (reservation_id, asset_id)
+);
+
+-- At most one still-open loss per physical entity (a recovered entity may be
+-- lost again on a later reservation and then gets a new open row).
+CREATE UNIQUE INDEX IF NOT EXISTS ux_loss_items_open_asset
+    ON loss_items(asset_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_loss_items_case ON loss_items(loss_case_id);
+CREATE INDEX IF NOT EXISTS idx_loss_items_status ON loss_items(status);
+CREATE INDEX IF NOT EXISTS idx_loss_items_asset ON loss_items(asset_id);
+CREATE INDEX IF NOT EXISTS idx_loss_items_res_asset ON loss_items(reservation_id, asset_id);
+
+-- One report per independently kept found physical item at a campus.
+CREATE TABLE IF NOT EXISTS found_reports (
+    report_id              TEXT PRIMARY KEY,
+    campus_id              TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    status                 TEXT NOT NULL DEFAULT 'active'
+                           CHECK (status IN ('active', 'withdrawn', 'claimed')),
+    registered_at_minute   INTEGER NOT NULL CHECK (registered_at_minute >= 0),
+    registered_at          TEXT NOT NULL,
+    withdrawn_at_minute    INTEGER,
+    withdrawn_at           TEXT,
+    withdraw_reason        TEXT,
+    claimed_loss_item_id   INTEGER,
+    claimed_at_minute      INTEGER,
+    claimed_at             TEXT,
+    note                   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_found_reports_status ON found_reports(status);
+CREATE INDEX IF NOT EXISTS idx_found_reports_campus ON found_reports(campus_id);
+
+-- Blurred-label candidates: each identifies one still-unsettled loss by the
+-- original reservation and entity number.  Several reports may share a
+-- candidate; the global maximum-matching analysis decides forced claims.
+CREATE TABLE IF NOT EXISTS found_report_candidates (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id       TEXT NOT NULL REFERENCES found_reports(report_id) ON DELETE CASCADE,
+    loss_item_id    INTEGER NOT NULL REFERENCES loss_items(id) ON DELETE RESTRICT,
+    reservation_id  TEXT NOT NULL,
+    asset_id        TEXT NOT NULL,
+    position        INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (report_id, loss_item_id),
+    UNIQUE (report_id, reservation_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_frc_loss_item ON found_report_candidates(loss_item_id);
+CREATE INDEX IF NOT EXISTS idx_frc_reservation_asset
+    ON found_report_candidates(reservation_id, asset_id);
 """
 
 
@@ -399,6 +507,48 @@ class Database:
         connection = self.connect()
         try:
             connection.executescript(SCHEMA)
+            self._migrate_location_event_kinds(connection)
             connection.commit()
         finally:
             connection.close()
+
+    def _migrate_location_event_kinds(self, connection: sqlite3.Connection) -> None:
+        """Rebuild asset_location_events when an old CHECK lacks lost/recovered.
+
+        SQLite cannot alter a CHECK constraint in place; the table is an
+        append-only ledger with no incoming foreign keys, so the standard
+        create-copy-drop-rename migration is safe and idempotent.
+        """
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='asset_location_events'"
+        ).fetchone()
+        if row is None or (row["sql"] or "").find("'recovered'") >= 0:
+            return
+        connection.executescript(
+            r"""
+            CREATE TABLE asset_location_events_new (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                asset_id        TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+                minute          INTEGER NOT NULL,
+                kind            TEXT NOT NULL
+                                CHECK (kind IN ('registered', 'loaded', 'signed',
+                                                'picked_up', 'returned',
+                                                'lost', 'recovered')),
+                campus_id       TEXT REFERENCES campuses(id) ON DELETE RESTRICT,
+                shuttle_id      TEXT REFERENCES shuttles(id) ON DELETE RESTRICT,
+                reservation_id  TEXT REFERENCES reservations(id) ON DELETE RESTRICT,
+                detail_json     TEXT NOT NULL DEFAULT '{}',
+                created_at      TEXT NOT NULL
+            );
+            INSERT INTO asset_location_events_new
+                (id, asset_id, minute, kind, campus_id, shuttle_id, reservation_id,
+                 detail_json, created_at)
+            SELECT id, asset_id, minute, kind, campus_id, shuttle_id, reservation_id,
+                   detail_json, created_at
+              FROM asset_location_events;
+            DROP TABLE asset_location_events;
+            ALTER TABLE asset_location_events_new RENAME TO asset_location_events;
+            CREATE INDEX IF NOT EXISTS idx_ale_asset_id ON asset_location_events(asset_id, id);
+            CREATE INDEX IF NOT EXISTS idx_ale_shuttle ON asset_location_events(shuttle_id, id);
+            """
+        )

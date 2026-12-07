@@ -25,6 +25,9 @@ _ACTION_POST_SUFFIXES = (
     "/confirm-loading",
     "/load",
     "/confirm",
+    "/confirm-claim",
+    "/claim",
+    "/withdraw",
     "/sign",
     "/sign-receipt",
     "/receive",
@@ -156,6 +159,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "/api/clock", "/api/campuses", "/api/circulation/assets",
                     "/api/circulation/locations", "/api/circulation/overview",
                     "/api/shuttles", "/api/reservations",
+                    "/api/loss-cases", "/api/loss-items", "/api/loss/matching",
+                    "/api/loss/overview", "/api/found-reports",
                 ],
             }
         if path == "/api/health":
@@ -229,6 +234,39 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
         if path.startswith("/api/reservations/") and len(path.split("/")) == 4:
             return s.get_reservation(path.split("/")[3])
+
+        # --------------------------------------------------------- loss tracing
+        loss_status = query.get("status", [None])[0]
+        loss_reservation_id = query.get("reservation_id", [None])[0]
+        loss_campus_id = query.get("campus_id", [None])[0]
+        loss_class_id = query.get("class_id", [None])[0]
+        loss_asset_id = query.get("asset_id", [None])[0]
+        if path in ("/api/loss-cases", "/api/loss/cases"):
+            return s.list_loss_cases(
+                status=loss_status, reservation_id=loss_reservation_id,
+                campus_id=loss_campus_id, class_id=loss_class_id,
+            )
+        if path.startswith("/api/loss-cases/") and len(path.split("/")) == 4:
+            return s.get_loss_case(path.split("/")[3])
+        if path.startswith("/api/loss/cases/") and len(path.split("/")) == 5:
+            return s.get_loss_case(path.split("/")[4])
+
+        if path in ("/api/loss-items", "/api/loss/items"):
+            return s.list_loss_items(
+                status=loss_status, reservation_id=loss_reservation_id,
+                asset_id=loss_asset_id, open_only=_bool_query(query, "open", False),
+            )
+        if path == "/api/loss/matching":
+            return s.loss_matching()
+        if path == "/api/loss/overview":
+            return s.loss_overview()
+
+        if path in ("/api/found-reports", "/api/loss-reports"):
+            return s.list_found_reports(status=loss_status, campus_id=loss_campus_id)
+        if path.startswith("/api/found-reports/") and len(path.split("/")) == 4:
+            return s.get_found_report(path.split("/")[3])
+        if path.startswith("/api/loss-reports/") and len(path.split("/")) == 4:
+            return s.get_found_report(path.split("/")[3])
 
         if path == "/api/audit-events":
             return s.list_audit_events(int(query.get("limit", ["100"])[0]))
@@ -373,6 +411,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return s.return_reservation(parts[3], data)
         if path == "/api/circulation/replan":
             return s.replan_circulation(reason=data.get("reason") or "http-manual-replan")
+
+        # --------------------------------------------------------- loss tracing
+        if path in ("/api/loss-cases", "/api/loss/register"):
+            return s.register_loss_case(data)
+        if path in ("/api/found-reports", "/api/loss-reports"):
+            return s.register_found_report(data)
+        for report_prefix in ("/api/found-reports/", "/api/loss-reports/"):
+            if path.startswith(report_prefix):
+                parts = path.split("/")
+                if len(parts) == 5 and parts[4] in ("withdraw", "cancel"):
+                    return s.withdraw_found_report(parts[3], data)
+                if len(parts) == 5 and parts[4] in ("confirm-claim", "claim", "confirm"):
+                    return s.confirm_found_claim(parts[3], data)
 
         raise ServiceError(f"未知 POST 路由: {path}", status=404, code="not_found")
 
