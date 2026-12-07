@@ -8,34 +8,10 @@ import uuid
 from typing import Any, Iterable, Sequence
 
 from .db import Database
+from .errors import ConflictError, NotFoundError, ServiceError
+from .circulation import CirculationMixin
 from .evaluation import evaluate_selection, utc_now
 from .solver import as_fraction, decimal_text
-
-
-class ServiceError(Exception):
-    def __init__(
-        self,
-        message: str,
-        *,
-        status: int = 400,
-        code: str = "bad_request",
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status = status
-        self.code = code
-        self.details = details or {}
-
-
-class NotFoundError(ServiceError):
-    def __init__(self, entity: str, entity_id: Any) -> None:
-        super().__init__(f"{entity} not found: {entity_id}", status=404, code="not_found")
-
-
-class ConflictError(ServiceError):
-    def __init__(self, message: str, *, code: str = "conflict", details: dict[str, Any] | None = None) -> None:
-        super().__init__(message, status=409, code=code, details=details)
 
 
 def _new_id(prefix: str) -> str:
@@ -46,10 +22,11 @@ def _json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-class LabService:
+class LabService(CirculationMixin):
     def __init__(self, database: str | Database = "weight_lab.db") -> None:
         self.db = database if isinstance(database, Database) else Database(database)
         self.db.initialize()
+        self.ensure_clock()
 
     # ------------------------------------------------------------------ audit
 
@@ -399,6 +376,9 @@ class LabService:
             trigger=f"measurement-registered:{measurement['id']}"
         )
         measurement["reevaluated_states"] = reevaluations
+        measurement["circulation_replan"] = self.replan_circulation(
+            reason=f"measurement-registered:{measurement['id']}"
+        )
         return measurement
 
     def list_measurements(
@@ -540,12 +520,16 @@ class LabService:
         reevaluations = self.reevaluate_all(
             trigger=f"calibration-{event_type}:{event_id}"
         )
+        replan_summary = self.replan_circulation(
+            reason=f"calibration-{event_type}:{event_id}"
+        )
         return {
             "event_id": event_id,
             "asset": self.get_asset(str(asset_id)),
             "affected_measurement_ids": affected_measurement_ids,
             "new_measurement": new_measurement,
             "reevaluated_states": reevaluations,
+            "circulation_replan": replan_summary,
         }
 
     def list_calibration_events(self, asset_id: str | None = None) -> list[dict[str, Any]]:
@@ -960,6 +944,7 @@ class LabService:
             for aid in asset_ids:
                 if not conn.execute("SELECT 1 FROM assets WHERE asset_id=?", (aid,)).fetchone():
                     raise NotFoundError("砝码", aid)
+            self.assert_assets_not_circulating(conn, asset_ids, entrypoint="issue")
             if combination_id:
                 combo = conn.execute(
                     "SELECT * FROM combinations WHERE id=?", (combination_id,)
@@ -1087,6 +1072,9 @@ class LabService:
 
             if not line_rows:
                 raise ServiceError("没有找到该班级当前未归还的发放记录")
+            self.assert_assets_not_circulating(
+                conn, [row["asset_id"] for row in line_rows], entrypoint="return"
+            )
             found_ids = {row["id"] for row in line_rows}
             if data.get("issue_line_ids"):
                 requested = {int(x) for x in data["issue_line_ids"]}

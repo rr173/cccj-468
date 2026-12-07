@@ -195,6 +195,176 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
 CREATE INDEX IF NOT EXISTS idx_audit_events_entity
     ON audit_events(entity_type, entity_id, id);
+
+-- ======================================================================
+-- Cross-campus shuttle circulation (integer-minute clock, reservations)
+-- ======================================================================
+
+CREATE TABLE IF NOT EXISTS campuses (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- The keeper-advanced integer-minute clock.  Exactly one row (id=1).
+CREATE TABLE IF NOT EXISTS clock_state (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    current_minute  INTEGER NOT NULL DEFAULT 0 CHECK (current_minute >= 0),
+    updated_at      TEXT NOT NULL
+);
+
+-- One-time registration of an entity that has no open issue line, joining
+-- the cross-campus circulation network with a recorded starting campus.
+CREATE TABLE IF NOT EXISTS circulation_assets (
+    asset_id               TEXT PRIMARY KEY REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    start_campus_id        TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    registered_at_minute   INTEGER NOT NULL CHECK (registered_at_minute >= 0),
+    registered_at          TEXT NOT NULL,
+    note                   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shuttles (
+    id                     TEXT PRIMARY KEY,
+    code                   TEXT UNIQUE,
+    origin_campus_id       TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    destination_campus_id  TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    depart_minute          INTEGER NOT NULL,
+    arrive_minute          INTEGER NOT NULL,
+    capacity               INTEGER NOT NULL CHECK (capacity >= 1),
+    registered_at_minute   INTEGER NOT NULL CHECK (registered_at_minute >= 0),
+    registered_at          TEXT NOT NULL,
+    note                   TEXT,
+    CHECK (origin_campus_id <> destination_campus_id),
+    CHECK (depart_minute < arrive_minute),
+    CHECK (depart_minute >= registered_at_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shuttles_route
+    ON shuttles(origin_campus_id, destination_campus_id, depart_minute);
+
+-- Exactly one loading confirmation per shuttle trip.
+CREATE TABLE IF NOT EXISTS shuttle_load_confirms (
+    shuttle_id           TEXT PRIMARY KEY REFERENCES shuttles(id) ON DELETE RESTRICT,
+    confirmed_at_minute  INTEGER NOT NULL,
+    confirmed_at         TEXT NOT NULL,
+    note                 TEXT
+);
+
+-- The frozen actual manifest of a confirmed trip (one row per loaded entity).
+CREATE TABLE IF NOT EXISTS shuttle_loads (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    shuttle_id          TEXT NOT NULL REFERENCES shuttles(id) ON DELETE CASCADE,
+    asset_id            TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    confirmed_at_minute INTEGER NOT NULL,
+    UNIQUE (shuttle_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shuttle_loads_asset ON shuttle_loads(asset_id);
+
+-- Whole-vehicle destination receipt, at most one per shuttle.
+CREATE TABLE IF NOT EXISTS shuttle_receipts (
+    shuttle_id        TEXT PRIMARY KEY REFERENCES shuttles(id) ON DELETE RESTRICT,
+    signed_at_minute  INTEGER NOT NULL,
+    signed_at         TEXT NOT NULL,
+    note              TEXT
+);
+
+-- Cross-campus experiment reservations bound to an already issued combination.
+CREATE TABLE IF NOT EXISTS reservations (
+    id                  TEXT PRIMARY KEY,
+    combination_id      TEXT NOT NULL REFERENCES combinations(id) ON DELETE RESTRICT,
+    class_id            TEXT NOT NULL REFERENCES classes(id) ON DELETE RESTRICT,
+    campus_id           TEXT NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    start_minute        INTEGER NOT NULL CHECK (start_minute >= 0),
+    end_minute          INTEGER NOT NULL,
+    seq                 INTEGER NOT NULL UNIQUE,
+    status              TEXT NOT NULL
+                        CHECK (status IN ('waiting', 'confirmed', 'picked_up',
+                                          'completed', 'cancelled', 'expired')),
+    wait_reason         TEXT,
+    decision_json       TEXT,
+    created_at          TEXT NOT NULL,
+    created_minute      INTEGER NOT NULL CHECK (created_minute >= 0),
+    cancelled_at_minute INTEGER,
+    cancelled_at        TEXT,
+    cancel_reason       TEXT,
+    note                TEXT,
+    CHECK (end_minute > start_minute),
+    CHECK (start_minute >= created_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reservations_status_seq
+    ON reservations(status, seq);
+CREATE INDEX IF NOT EXISTS idx_reservations_combo
+    ON reservations(combination_id);
+CREATE INDEX IF NOT EXISTS idx_reservations_campus_window
+    ON reservations(campus_id, start_minute, end_minute);
+
+-- Actual whole-set pickup at the reservation start minute.
+CREATE TABLE IF NOT EXISTS reservation_pickups (
+    reservation_id      TEXT PRIMARY KEY REFERENCES reservations(id) ON DELETE CASCADE,
+    picked_at_minute    INTEGER NOT NULL,
+    picked_at           TEXT NOT NULL,
+    note                TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reservation_pickup_items (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id  TEXT NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+    asset_id        TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    UNIQUE (reservation_id, asset_id)
+);
+
+-- Actual whole-set return at/after the planned end minute; assets stay at campus.
+CREATE TABLE IF NOT EXISTS reservation_returns (
+    reservation_id     TEXT PRIMARY KEY REFERENCES reservations(id) ON DELETE CASCADE,
+    returned_at_minute INTEGER NOT NULL,
+    returned_at        TEXT NOT NULL,
+    note               TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reservation_return_items (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id  TEXT NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+    asset_id        TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    UNIQUE (reservation_id, asset_id)
+);
+
+-- Append-only physical location ledger. The latest row per asset is its
+-- current location: campus event kinds leave it on a campus, 'loaded' leaves
+-- it aboard the referenced shuttle until the matching 'signed' event.
+CREATE TABLE IF NOT EXISTS asset_location_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id        TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    minute          INTEGER NOT NULL,
+    kind            TEXT NOT NULL
+                    CHECK (kind IN ('registered', 'loaded', 'signed',
+                                    'picked_up', 'returned')),
+    campus_id       TEXT REFERENCES campuses(id) ON DELETE RESTRICT,
+    shuttle_id      TEXT REFERENCES shuttles(id) ON DELETE RESTRICT,
+    reservation_id  TEXT REFERENCES reservations(id) ON DELETE RESTRICT,
+    detail_json     TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ale_asset_id ON asset_location_events(asset_id, id);
+CREATE INDEX IF NOT EXISTS idx_ale_shuttle ON asset_location_events(shuttle_id, id);
+
+-- Current planner loading arrangement (rebuilt on every replan). One row per
+-- asset leg assigned to an as-yet-unconfirmed shuttle for a selected order.
+CREATE TABLE IF NOT EXISTS plan_legs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id   TEXT NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+    asset_id         TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    shuttle_id       TEXT NOT NULL REFERENCES shuttles(id) ON DELETE CASCADE,
+    leg_position     INTEGER NOT NULL,
+    depart_minute    INTEGER NOT NULL,
+    arrive_minute    INTEGER NOT NULL,
+    UNIQUE (reservation_id, asset_id, shuttle_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_legs_shuttle ON plan_legs(shuttle_id);
+CREATE INDEX IF NOT EXISTS idx_plan_legs_reservation ON plan_legs(reservation_id);
 """
 
 

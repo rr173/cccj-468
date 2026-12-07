@@ -162,6 +162,115 @@ ON issue_lines(asset_id) WHERE returned_at IS NULL;
 - 配组签发时的 `basis_snapshot` 固化当时课题区间、所选实体、全部有效测量行和求解结果；后续版本替代或校准变化不会改写该快照。
 - `state_evaluations` 追加保存每次重新评估的区间、原因和冲突详情。
 
+## 跨校借用预约与校际班车流转
+
+在原有配组签发/领还体系之上，新增一套**整数分钟时钟 + 班车网络 + 整组预约**的跨校周转子系统。所有新表随 `LabService` 初始化自动创建，旧数据库重启后即可使用；全部状态落 SQLite，重启后可接着办。
+
+### 8. 时钟、校区与周转登记
+
+- 时钟从 `0` 开始，只能由库管通过 `POST /api/clock/advance` 向前推进（`{"minutes": 5}` 增量或 `{"to_minute": 120}` 绝对分钟）。所有班车、预约、装车、签收、领还事件都以当前时钟分钟为时间戳。
+- `GET/POST /api/campuses` 管理校区（`campus_id`、`name`）。
+- `POST /api/circulation/register` 由库管把**没有未结领用**（无 `issue_lines.returned_at IS NULL` 记录）的实体一次性登记到起始校区，使其加入跨校周转：
+  - 请求：`{"campus_id": "CA", "asset_ids": ["W-01", "W-02"]}`；也接受单个 `asset_id`。
+  - 同一实体重复登记同一校区是幂等的（返回 `already_registered`，不重复占位、不重复写位置流水）；改登其他校区返回 `409 circulation-campus-conflict`；存在未结领用返回 `409 asset-has-open-issue`。
+- 参加周转的砝码**不能再走** `POST /api/issues`、`POST /api/returns`：命中即 `409 asset-in-cross-circulation`，必须通过预约的装车交接与整组领还流转。未参加周转的砝码原业务完全不变。
+
+### 9. 班车与容量
+
+`POST /api/shuttles` 登记班车：
+
+```json
+{
+  "shuttle_id": "BUS-01",
+  "origin_campus_id": "CA",
+  "destination_campus_id": "CB",
+  "depart_minute": 10,
+  "arrive_minute": 30,
+  "capacity": 2
+}
+```
+
+约束：起讫校区不同；`depart_minute < arrive_minute`；**出发分钟不得早于班车登记时刻**（登记时的当前时钟）；`capacity >= 1`。所有实体（不分配组）共用每趟车容量。
+
+- `GET /api/shuttles`、`GET /api/shuttles/{id}` 返回每趟车的**现行装载安排** `planned_loads`（规划器当前为各选中预约分配的实体-行程腿）、座位占用/剩余、确认后的 `confirmed_loads` 实装清单与 `receipt` 签收记录，以及状态 `planned / departure-minute / departed-unconfirmed / loading-confirmed / signed`。
+- `POST /api/shuttles/{id}/confirm-loading`：库管在出发分钟（时钟到达 `depart_minute` 及以后）从现行安排确认**实际装上的在库实体**。默认取当前 `planned_loads` 中此刻确实位于起讫校区（位置流水最后一条为 `registered/signed/returned` 且校区等于起点）的实体；也可用 `{"asset_ids": [...]}` 指定清单（必须来自现行安排）。每趟车只确认一次，重复确认返回 `409 shuttle-already-confirmed`；确认后清单冻结，该班车不再接收新的规划腿。
+- `POST /api/shuttles/{id}/sign`（别名 `/sign-receipt`）：目的校区**整车签收**，必须已有装车确认且当前时钟 `>= arrive_minute`，否则分别 `409 loading-not-confirmed` / `409 arrival-not-reached`；每趟一次（重复 `409 shuttle-already-signed`）。签收后每件实装实体的位置流水追加 `signed`，实物落到目的校区。
+
+出发分钟过后仍未确认装车的班车不再可用于新安排；已确认装车但在计划到达分钟（含）之后仍未签收的在途实体，在实际签收前会被规划器视为**阻断**，不能进入任何新计划。
+
+### 10. 跨校预约与接单保住规则
+
+`POST /api/reservations`：
+
+```json
+{
+  "reservation_id": "RES-01",
+  "combination_id": "SET-A1",
+  "campus_id": "CB",
+  "start_minute": 40,
+  "end_minute": 70
+}
+```
+
+校验：配组存在且**当前仍具备量程资格**（`combinations.status='issued'` 且最新评估 `ok`；校准停用会自动暂停并触发重排）；配组全部实体均已登记周转；`start_minute >= 当前时钟`；`end_minute > start_minute`。
+
+预约生命周期状态：
+
+| 状态 | 含义 |
+|---|---|
+| `waiting` | 已登记但本轮未被选中（**待调剂**），`wait_reason` 给出原因；不占用任何座位/时段 |
+| `confirmed` | 已按接单顺序被保住，等待开始分钟整组实领 |
+| `picked_up` | 已在开始分钟整组到齐并实领，使用时段 `[start, end)` 内留在使用校区 |
+| `completed` | 已在结束分钟或之后整组实还，砝码留在使用校区 |
+| `cancelled` | 未领预约被 `POST /api/reservations/{id}/cancel` 取消 |
+| `expired` | 未领且当前时钟越过 `start_minute`（`start < clock`）自动失效 |
+
+**重保算法**（每次实物/班次/时钟/量程资格变化或未领预约取消后，在一个写事务内重算）：
+
+1. 先把过了领用分钟仍未领的预约置为 `expired`；
+2. 按 `seq`（接单先后）遍历仍有效（`waiting/confirmed`）的预约；已 `picked_up` 的预约作为不可改的锁定承诺；
+3. 对每个候选单，用确定性的时间展开路由 + 容量 CSP 检查「锁定单 + 已选单 + 候选单」是否能同时兑现：每块实体沿整数分钟班车网络找路径（允许等待、分车、中转，同分钟交接满足 `next.depart >= prev.arrive`），同一实体的多个使用时段不得重叠，每条班车腿计一个共享座位，终点到达不晚于 `start_minute`；
+4. 能同时兑现已选单才纳入（置 `confirmed` 并写入 `plan_legs`），否则置 `waiting` 并记录原因（`combination-not-qualified` / `asset-blocked` / `usage-overlap` / `no-route` / `capacity-conflict`）；
+5. 接新单永远不会挤掉更早的、仍可恢复的旧单；已发生的装车、签收、实领、实还是冻结事实，规划器只改排尚未发生的行程，已确认班车与已实领时段不可被重排。
+
+关键交接操作：
+
+- `POST /api/reservations/{id}/pickup`：仅 `confirmed`、时钟 `>= start_minute`、配组当前仍有量程资格、且**整组每个实体的最新位置都在预约校区**（整组到齐，实体不可替换）时允许；否则 `409 reservation-not-confirmed / pickup-before-start / combination-not-qualified / group-not-arrived`。
+- `POST /api/reservations/{id}/return`：仅 `picked_up` 且时钟 `>= end_minute` 可整组实还；重复归还 `409 reservation-already-returned`。同一分钟内先还后领即可完成背靠背接续（示例 RES-B1→RES-B2）。
+- `POST /api/reservations/{id}/cancel`：仅未领（`waiting/confirmed`）可取消；取消后立即触发全量重保。
+- `POST /api/circulation/replan`：手动触发一次重算。
+
+校准/测量变化会在原有 `reevaluate_all` 之后自动调用重保：配组失格的预约降为 `waiting(combination-not-qualified)`，但**实物位置与已实领事实不变**；恢复资格后旧单按顺序重新被保住。
+
+### 11. 查询接口
+
+- `GET /api/reservations`（可按 `status / combination_id / campus_id / class_id / selected` 过滤）与 `GET /api/reservations/{id}`：预约状态、资格、`routes`（每块实体的计划/历史班车腿）、`plan_legs`、`pickup/return` 交接事实、每块实体当前位置。
+- `GET /api/shuttles`、`GET /api/shuttles/{id}`：逐车计划装载、实装清单、签收与容量占用。
+- `GET /api/circulation/assets`、`GET /api/circulation/locations`：周转实体登记信息与当前位置视图。
+- `GET /api/assets/{asset_id}/location`：单块砝码的位置（`at_campus` / `in_transit` 班次 / `in_use`）、状态提示与完整位置流水 `timeline`；`GET /api/assets` 列表也附带 `in_circulation` 与 `circulation_location`。
+- `GET /api/circulation/overview`：时钟、校区、全部班车、全部预约、位置/状态计数的一屏总览。
+
+### 12. 可复跑示例
+
+```bash
+# 一键跑完整 HTTP 示例（进程内启动真实 HTTP 服务，跑完输出全部断言）
+./scripts/run_cross_campus_demo.sh
+# 或直接
+python3 examples/cross_campus_http_demo.py --once
+
+# 保留服务以便手工 curl（默认 127.0.0.1:8011，库 data/cross_campus_demo.db）
+python3 examples/cross_campus_http_demo.py
+# 也可以对接已启动的后端
+python3 examples/cross_campus_http_demo.py --base-url http://127.0.0.1:8000 --once
+```
+
+示例固定时间线并带断言，演示两个规定情节：
+
+1. **绕过满载直达车**：`BUS-DIRECT`（甲→乙，10→30，容量 2）被更早接单的 `RES-A1`（W4/W5）占满；3 件配组 `SET-TRIO` 的 `RES-A2`（[40,70)）被规划为 `BUS-VIA-CA`（甲→丙 5→15）+ `BUS-CB`（丙→乙 20→28），并完整执行确认装车、签收、整组领还。
+2. **未按时签收影响接续**：`BUS-Y1`（丁→丙 100→108）装 W6/W7 后，时钟到 108 而不签收；`RES-B1`（[125,150)）与同配组背靠背的接续单 `RES-B2`（[150,180)）立即变为 `waiting/asset-blocked`，原接续车 `BUS-Y2` 安排撤除；115 分钟补签收后，规划器改排尚未发车的备用车 `BUS-Y3`（120→124），两张旧单恢复 `confirmed` 并在 125/150/180 分钟完成领取、同分钟交接与归还。
+
+对应单元/HTTP 测试见 `tests/test_circulation.py`（15 个用例，覆盖时钟、登记幂等与旧入口隔离、班车校验、容量绕车、晚签收阻断与恢复、过期/取消重排、同实体时段冲突、校准降格与恢复、重启续办、并发重复确认单赢家）。
+
 ## HTTP API
 
 所有请求/响应均为 JSON。错误形状统一为：
@@ -195,9 +304,19 @@ ON issue_lines(asset_id) WHERE returned_at IS NULL;
 | 当前状态 | `GET /api/states` | `continuable`、`physical` 查询参数 |
 | 试算 | `POST /api/evaluate` | 不签发的量程检查 |
 | 推荐组合 | `POST /api/suggestions` | 只在本班持有/可领取池中枚举通过保证的子集 |
-| 实发 | `GET/POST /api/issues`，`GET /api/issues/{id}` | 发放批次 |
-| 归还 | `GET/POST /api/returns`，`GET /api/returns/{id}` | 归还批次 |
+| 实发 | `GET/POST /api/issues`，`GET /api/issues/{id}` | 发放批次（周转实体被拒绝） |
+| 归还 | `GET/POST /api/returns`，`GET /api/returns/{id}` | 归还批次（周转实体被拒绝） |
 | 审计 | `GET /api/audit-events?limit=100` | 本地操作留痕 |
+| 分钟时钟 | `GET /api/clock`，`POST /api/clock/advance`（或 `/api/clock`、`/api/clock/tick`） | 库管向前推进的整数分钟时钟 |
+| 校区 | `GET/POST /api/campuses`，`GET /api/campuses/{id}` | 流转校区 |
+| 周转登记 | `POST /api/circulation/register`，`GET /api/circulation/assets` | 无未结领用实体一次性登记起始校区 |
+| 位置总览 | `GET /api/circulation/locations`，`GET /api/circulation/overview`，`GET /api/assets/{id}/location` | 校区/在途班次/使用中位置与流水 |
+| 班车 | `GET/POST /api/shuttles`，`GET /api/shuttles/{id}` | 编号、起讫校区、分钟时刻、容量与逐车安排 |
+| 装车确认 | `POST /api/shuttles/{id}/confirm-loading` | 出发分钟确认一次实装在库清单 |
+| 整车签收 | `POST /api/shuttles/{id}/sign`（`/sign-receipt`） | 不早于计划到达的目的校区签收 |
+| 跨校预约 | `GET/POST /api/reservations`，`GET /api/reservations/{id}` | 已签发配组的校区实验时段与重保状态 |
+| 预约交接 | `POST /api/reservations/{id}/cancel\|pickup\|return` | 取消/开始分钟整组实领/结束后整组实还 |
+| 手动重排 | `POST /api/circulation/replan` | 按接单顺序重新保住整单 |
 
 常用查询参数：
 
@@ -369,15 +488,19 @@ app.py                  # 根 HTTP 启动入口
 weight_lab/
   solver.py             # Fraction 两阶段单纯形、LP 结果与十进制格式化
   evaluation.py         # 测量约束、鲁棒区间、冲突删除过滤
-  db.py                 # SQLite schema、连接和事务
-  service.py            # 全部业务规则、事务、快照、审计、库存
+  errors.py             # ServiceError / NotFoundError / ConflictError
+  db.py                 # SQLite schema、连接和事务（含跨校周转全部表）
+  planner.py            # 时间展开路由枚举 + 共享容量 CSP + 接单顺序贪心判定
+  circulation.py        # CirculationMixin：时钟/校区/登记/班车/预约/领还/重保/位置
+  service.py            # 全部原有业务规则、事务、快照、审计、库存（组合 CirculationMixin）
   api.py                # stdlib HTTP 路由和 JSON 错误处理
   cli.py                # 本地命令行入口
   demo.py               # 可重复教学示例和冲突演示
   __main__.py           # python -m weight_lab
-examples/seed_demo.py   # 示例播种脚本
-scripts/                # 测试与演示启动脚本
-tests/                  # solver、service、HTTP API 测试
+examples/seed_demo.py   # 原教学示例播种脚本
+examples/cross_campus_http_demo.py  # 跨校班车绕车 + 晚签收接续的可复跑 HTTP 示例
+scripts/                # 测试与演示启动脚本（含 run_cross_campus_demo.sh）
+tests/                  # solver、service、HTTP API 与跨校周转测试
 ```
 
 ## 验证
@@ -394,8 +517,21 @@ tests/                  # solver、service、HTTP API 测试
 - 同编号版本链、旧依据快照、校准到期停用与新版恢复；
 - HTTP 健康检查、完整 CRUD、发放/归还和 `422/404` 错误形状。
 
+跨校周转测试（`tests/test_circulation.py`，15 个用例）额外覆盖：
+
+- 时钟单调推进、校区与一次性周转登记的幂等/冲突/未结领用闸门；
+- 周转实体被原发放/归还入口拒绝；
+- 班车时刻与容量校验、装车确认与整车签收的时刻/一次性闸门；
+- 容量 2 直达车被早单占满时，3 件整组经中转绕路的完整装车-签收-领还链；
+- 到点未签收使接续预约变为 `待调剂(asset-blocked)`，补签收后改排备用班车并恢复旧单；
+- 取消早单释放容量、同实体重叠时段冲突、越过领用分钟自动失效；
+- 校准停用降格预约且不改实物位置，恢复资格后旧单重新保住并可实领；
+- 重启后续办、5 线程并发重复确认只有一个赢家、新 HTTP 路由端到端流程。
+
 运行：
 
 ```bash
+./scripts/test.sh
 python3 -m unittest discover -s tests -v
+python3 examples/cross_campus_http_demo.py --once   # 跨校周转可复跑示例（带断言）
 ```

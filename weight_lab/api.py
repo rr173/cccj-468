@@ -19,6 +19,31 @@ def _bool_query(query: dict[str, list[str]], name: str, default: bool = False) -
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+# POST action endpoints that mutate an existing resource and return 200
+# (creating endpoints return 201).
+_ACTION_POST_SUFFIXES = (
+    "/confirm-loading",
+    "/load",
+    "/confirm",
+    "/sign",
+    "/sign-receipt",
+    "/receive",
+    "/cancel",
+    "/pickup",
+    "/checkout",
+    "/return",
+    "/checkin",
+)
+_ACTION_POST_PATHS = {
+    "/api/returns", "/api/clock", "/api/clock/advance", "/api/clock/tick",
+    "/api/reevaluate-all", "/api/circulation/replan",
+}
+
+
+def _is_action_post(path: str) -> bool:
+    return path in _ACTION_POST_PATHS or path.endswith(_ACTION_POST_SUFFIXES)
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     service: LabService | None = None
 
@@ -96,7 +121,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 data = self._read_json()
                 payload = self._route_post(path, data)
             if payload is not None:
-                self._send_json(200 if method == "GET" or path in ("/api/returns",) else 201, payload)
+                if method == "GET" or _is_action_post(path):
+                    status = 200
+                else:
+                    status = 201
+                self._send_json(status, payload)
         except ServiceError as exc:
             self._send_error(exc)
         except (ValueError, TypeError) as exc:
@@ -124,6 +153,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "/api/measurements", "/api/combinations", "/api/states",
                     "/api/evaluate", "/api/suggestions",
                     "/api/issues", "/api/returns", "/api/calibration-events", "/api/audit-events",
+                    "/api/clock", "/api/campuses", "/api/circulation/assets",
+                    "/api/circulation/locations", "/api/circulation/overview",
+                    "/api/shuttles", "/api/reservations",
                 ],
             }
         if path == "/api/health":
@@ -150,9 +182,56 @@ class ApiHandler(BaseHTTPRequestHandler):
             return s.get_project(path.split("/")[3])
 
         if path == "/api/assets":
-            return s.list_assets()
-        if path.startswith("/api/assets/") and len(path.split("/")) == 4:
-            return s.get_asset(path.split("/")[3])
+            return s.list_assets_detailed()
+        if path.startswith("/api/assets/"):
+            parts = path.split("/")
+            if len(parts) == 4:
+                return s.get_asset(parts[3])
+            if len(parts) == 5 and parts[4] == "location":
+                return s.asset_location(parts[3])
+
+        if path == "/api/clock":
+            return s.get_clock()
+        if path == "/api/campuses":
+            return s.list_campuses()
+        if path.startswith("/api/campuses/") and len(path.split("/")) == 4:
+            return s.get_campus(path.split("/")[3])
+
+        if path == "/api/circulation/assets":
+            return s.list_circulation_assets(
+                campus_id=query.get("campus_id", [None])[0]
+            )
+        if path in ("/api/circulation/locations", "/api/locations"):
+            return s.list_asset_locations()
+        if path == "/api/circulation/overview":
+            return s.circulation_overview()
+
+        if path in ("/api/shuttles", "/api/transfers"):
+            return s.list_shuttles(
+                campus_id=query.get("campus_id", [None])[0],
+                origin_campus_id=query.get("origin_campus_id", [None])[0],
+                destination_campus_id=query.get("destination_campus_id", [None])[0],
+            )
+        if path.startswith("/api/shuttles/") and len(path.split("/")) == 4:
+            return s.get_shuttle(path.split("/")[3])
+
+        if path == "/api/reservations":
+            selected_raw = query.get("selected", [None])[0]
+            selected = None
+            if selected_raw is not None:
+                selected = _bool_query(query, "selected", True) if selected_raw != "" else True
+            return s.list_reservations(
+                status=query.get("status", [None])[0],
+                combination_id=query.get("combination_id", [None])[0],
+                campus_id=query.get("campus_id", [None])[0],
+                class_id=query.get("class_id", [None])[0],
+                selected=selected,
+            )
+        if path.startswith("/api/reservations/") and len(path.split("/")) == 4:
+            return s.get_reservation(path.split("/")[3])
+
+        if path == "/api/audit-events":
+            return s.list_audit_events(int(query.get("limit", ["100"])[0]))
 
         if path == "/api/measurements":
             return s.list_measurements(
@@ -207,8 +286,6 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/calibration-events":
             return s.list_calibration_events(query.get("asset_id", [None])[0])
-        if path == "/api/audit-events":
-            return s.list_audit_events(int(query.get("limit", ["100"])[0]))
 
         raise ServiceError(f"未知 GET 路由: {path}", status=404, code="not_found")
 
@@ -265,6 +342,37 @@ class ApiHandler(BaseHTTPRequestHandler):
             return s.register_return(data)
         if path == "/api/reevaluate-all":
             return s.reevaluate_all(trigger=data.get("trigger") or "http-manual")
+
+        # ------------------------------------------------ cross-campus circulation
+        if path in ("/api/clock", "/api/clock/advance", "/api/clock/tick"):
+            return s.advance_clock(data)
+        if path == "/api/campuses":
+            return s.create_campus(
+                campus_id=data.get("campus_id") or data.get("id"),
+                name=data.get("name"),
+            )
+        if path == "/api/circulation/register":
+            return s.register_circulation(data)
+        if path == "/api/shuttles":
+            return s.create_shuttle(data)
+        if path.startswith("/api/shuttles/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[4] in ("confirm-loading", "load", "confirm"):
+                return s.confirm_shuttle_loading(parts[3], data)
+            if len(parts) == 5 and parts[4] in ("sign", "sign-receipt", "receive"):
+                return s.sign_shuttle_receipt(parts[3], data)
+        if path == "/api/reservations":
+            return s.create_reservation(data)
+        if path.startswith("/api/reservations/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[4] == "cancel":
+                return s.cancel_reservation(parts[3], data)
+            if len(parts) == 5 and parts[4] in ("pickup", "checkout"):
+                return s.pickup_reservation(parts[3], data)
+            if len(parts) == 5 and parts[4] in ("return", "checkin"):
+                return s.return_reservation(parts[3], data)
+        if path == "/api/circulation/replan":
+            return s.replan_circulation(reason=data.get("reason") or "http-manual-replan")
 
         raise ServiceError(f"未知 POST 路由: {path}", status=404, code="not_found")
 
