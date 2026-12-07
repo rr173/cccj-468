@@ -373,6 +373,123 @@ python3 examples/loss_tracing_http_demo.py --base-url http://127.0.0.1:8000 --on
 
 对应测试见 `tests/test_loss.py`（14 个用例：分组校验与流水、归还实体周转与遗失阻断、背靠背订单降级、A/B 强制匹配引擎、撤回与已认领不可撤、候选必须未结、再次遗失旧报告失效、5 线程并发认领/重复登记单赢家、重启续办、HTTP 全流程与错误形状）。
 
+### 14. 担保账户与跨校预约担保（额度账目、联合重保、逐件锁定与释放）
+
+各校愿意拿出有限额度为外借砝码担保，也需要随时查清哪些额度还被未归还砝码占用。在第 8–13 节的周转/遗失体系之上新增一套**非负整数额度账户 + 逐件担保请求 + 联合额度 CSP + 实领锁定/逐笔释放**子系统，全部新表随 `LabService` 初始化自动创建，旧库重启即可使用。担保是独立于班车时段的** standing credit line**：同一账户的占用跨所有预约时段累加，即使各预约的使用时段互不重叠。
+
+#### 14.1 担保账户与额度调整
+
+库管用 HTTP 开设账户并调整额度（额度为非负整数，`account_id` 可自备，缺省自动生成 `GA-xxxx`）：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/guarantee-accounts \
+  -H 'Content-Type: application/json' \
+  -d '{"account_id":"GA-SOLO","name":"甲校专属担保线","quota":12}'
+
+curl -X POST http://127.0.0.1:8000/api/guarantee-accounts/GA-SOLO/quota \
+  -H 'Content-Type: application/json' -d '{"quota":9}'
+```
+
+账户账目（`GET /api/guarantee-accounts` 列表与 `GET /api/guarantee-accounts/{id}` 详情）给出：
+
+- `quota`：总额度；
+- `locked_used`：该账户**未释放的实领担保**（分配行 `phase='locked'` 且未转 `released` 的金额合计），即被尚未完成释放的实领逐件占用的数；
+- `committed_used`：**仍承诺但未实领**的担保（`phase='planned'` 的金额合计，只属于当前 `confirmed` 的担保预约）；
+- `used_total = locked_used + committed_used`，`available_quota = quota - used_total`；
+- `locked_details`：未释放实领明细，逐行给出 `reservation_id / asset_id / amount / locked_at_minute / 预约状态与时段 / 砝码标签`；
+- `committed_details`：当前承诺（未实领、可重配）的逐件来源明细；
+- 详情另含 `released_details`（释放历史：金额、`release_reason`、`released_at_minute`、`release_ref`）与 `allowed_requests`（哪些预约件允许该账户出资）。
+
+额度规则：
+
+- 任何时刻每个账户都满足 `locked_used + committed_used <= quota`，与预约时段是否重叠无关。承诺成立时系统已用联合分配证明足额；后续每次重排在同一写事务内重建未领承诺。
+- **调低额度的下限是 `locked_used`（未释放的实领担保）**：`new_quota < locked_used` 返回 `409 guarantee-quota-below-locked`，响应 `details` 带 `requested_quota / locked_used / minimum_quota`，额度不变、不触发重排。遗失中未找回的砝码其担保仍属未释放实领，因此这条底线天然保护“已实领且未释放”的占用。
+- 其他额度变更（调高、设为等于底线、任意成功调整）都在**同一个 `BEGIN IMMEDIATE` 事务**内更新账户并立即调用全量重保：若新额度不足以保住当前接单顺序上的全部未领担保，靠后的担保预约按顺序降为 `waiting(guarantee-capacity-conflict)` 并撤除其 `planned` 份额；额度恢复后旧单按序重新被保住。
+
+#### 14.2 担保预约请求与“实物 + 担保”联合接单
+
+`POST /api/reservations` 在原有字段之外可选携带 `guarantees`；**不带该字段（或为 `null`）的预约完全走原流程**，不产生任何担保行，既有测试与示例不变。携带时必须对配组内**每件砝码各提交一条**（不多不少、不重复、必须属于配组），每条给出正整数 `amount`（≥1，拒绝负数/小数/布尔）与非空 `account_ids`（必须全部是已存在账户）：
+
+```json
+{
+  "reservation_id": "RES-GUAR",
+  "combination_id": "SET-G3",
+  "campus_id": "CB",
+  "start_minute": 40,
+  "end_minute": 80,
+  "guarantees": [
+    {"asset_id": "WG01", "amount": 3, "account_ids": ["GA-SOLO"]},
+    {"asset_id": "WG02", "amount": 4, "account_ids": ["GA-SOLO"]},
+    {"asset_id": "WG03", "amount": 5, "account_ids": ["GA-SOLO", "GA-SHARED"]}
+  ]
+}
+```
+
+- 同一件砝码的额度**可由多个账户分担**：规划器把每件的需求拆成若干正整数份额，物化成为 `guarantee_allocations` 中不同 `account_id` 的行（零流不建行，每行 `amount > 0`，并有 `UNIQUE(reservation_id, asset_id, account_id)` 兜底）。
+- 请求校验失败分别返回 `400 guarantee-request-invalid / guarantee-amount-invalid / guarantee-coverage-mismatch / guarantee-duplicate-item / guarantee-accounts-required / guarantee-asset-not-in-combination`；引用不存在的账户在预约写事务内抛 `404 not_found` 并整体回滚，不会留下半成品预约。
+
+重保算法在第 10 节接单顺序贪心循环中加入担保维度：
+
+1. 先按原规则把越过开始分钟的未领单置 `expired`；
+2. 按 `seq` 遍历 `waiting/confirmed` 预约，`picked_up` 单仍是不可改的锁定承诺（其实物任务与 `locked` 担保都冻结）；
+3. 对候选单先跑既有时间展开路由 + 班车容量 CSP（锁定单 + 已选单 + 候选单同时可周转）；实物不可行时仍记原原因（`combination-not-qualified / asset-blocked / usage-overlap / no-route / capacity-conflict`）；
+4. 实物可行且该单是担保单时，对**所有已选中的担保单 + 候选单**运行确定性整数担保流：网络 `源 → 每件需求节点（容量=所需正整数）→ 允许账户节点（容量=该件需求）→ 账户汇点（容量=quota − 该账户未释放实领）`，用自带 Dinic 最大流判定；最大流等于全部需求才允许承诺，并把净流抽取为确定性的 `planned` 份额；
+5. 担保不可行则候选降为 `waiting`，`wait_reason=guarantee-capacity-conflict`，`decision.guarantee` 带 `required_total / max_allocatable / shortfall / account_residual` 诊断；
+6. 每轮重排先删除全部 `phase='planned'` 行再按最终联合分配重建——**未实领的担保来源始终允许重配**；没有承诺（waiting/expired/cancelled/失格）的预约不写计划腿、不写计划份额，因此不占班车座位也不占额度。
+
+联合求解是全局的而非逐单贪心：早先灵活单的 `planned` 份额可以在同一次重排中整体挪到其他账户，从而给后来“只能找单个账户出资”的订单腾出唯一账户。可复跑样例正是这一形状（见 14.6）。
+
+#### 14.3 实领锁定、不得换账与逐笔释放
+
+担保分配行生命周期为 `planned → locked → released`，所有状态迁移与实物交接在同一写事务内生效：
+
+- **整组实领 `POST /api/reservations/{id}/pickup`**：在既有全部实物/资格/到齐校验通过后，`lock_reservation_guarantees` 校验该预约每件的 `planned` 份额之和恰好等于请求额度、且转换后各账户 `locked + 新增 ≤ quota`，然后把这些行**原地**置为 `locked` 并写 `locked_at_minute`，逐件锁定实际担保来源与各自占用数；响应新增 `guarantee_lock`（每件 sources 与各账户占用），预约查询的 `guarantee.items[].state` 变为 `locked`。此后任何重排、时钟推进、额度调高都不会改动这些行（没有换账入口，唯一约束与条件更新保证）。实领触发的重排把新锁定额计入固定账本，其他仍承诺预约的担保在同一容量账下继续被保住（它们的份额是同一可行流的子集）。
+- **普通整组实还 `POST /api/reservations/{id}/return`**：与归还流水/预约 `completed` 同事务把该预约全部 `locked` 行置 `released`，`release_reason='whole-return'`、`released_at_minute=当前时钟`，整组担保一次性释放；重复归还仍由 `reservation-already-returned` 拦截，条件更新保证不会重复释放。
+- **遗失登记 `POST /api/loss-cases`**：沿用第 13 节的分组校验与流水；担保侧只释放**已交回组**每件对应的锁定行，`release_reason='loss-returned'`、`release_ref=loss_case_id`；**遗失组的锁定份额原样保留**，继续占用原账户额度。响应与遗失单详情带 `guarantee_release`。
+- **确认找回 `POST /api/found-reports/{id}/confirm-claim`**：只有强制匹配判定通过、遗失项置 `recovered` 并写入 `recovered` 位置流水的同一事务内，才释放该件的锁定行，`release_reason='loss-recovered'`；分配行的 `account_id` 始终是该次实领锁定的**原担保账户**，因此额度精确回到原账户（即使其间额度被调整过——额度下调底线保证它从未低于这笔锁定）。
+- **以下事件一律不解除实领占用**：时钟到达/越过计划结束分钟但没有真实交接；校准 `expired/recalled/corrected` 导致配组暂停与重排（未领承诺会因 `combination-not-qualified` 撤销其 `planned` 份额，但 `picked_up` 单的 `locked` 不动）；登记/撤回拾获报告、甚至提交错误的认领（`claim-not-determinable` 事务回滚）。只有上述四种真实交接/结清路径会释放对应锁定。
+
+#### 14.4 并发、重复办理与重启
+
+- 所有担保写操作（开户/调额、担保下单、实领锁定、整组归还释放、遗失部分释放、认领找回释放）与既有交接/重排一样走 `Database.transaction()` 的 `BEGIN IMMEDIATE` + `busy_timeout=30000`；并发请求等价于某个串行顺序。
+- 额度下调的底线检查与实领锁定都在写锁内读数并条件更新；`guarantee_allocations` 的唯一约束与 `UPDATE ... WHERE phase='locked'` 保证并发下不会重复占用或释放（`tests/test_guarantee.py` 含 2 线程“实领 vs 调额”竞态与 5 线程重复归还单赢家用例）。
+- 全部账目可由分配行重算，服务重启后 `LabService` 重新初始化即继续；新表 `CREATE TABLE IF NOT EXISTS` 使旧库直接升级（已验证删掉新表的旧库重开后自动重建、旧数据保留）。
+
+#### 14.5 担保查询入口
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/guarantee-accounts` | 开设担保账户（`account_id` 可缺省、`name`、非负整数 `quota`/`initial_quota`、`note`） |
+| `GET /api/guarantee-accounts` | 全部账户账目：总额度、`locked_used/committed_used/used_total/available_quota` 与未释放实领/承诺明细 |
+| `GET /api/guarantee-accounts/{id}` | 单账户完整账目，另含 `released_details` 释放历史与 `allowed_requests` |
+| `POST /api/guarantee-accounts/{id}/quota`（别名 `/adjust-quota`；POST 账户资源本体也可调额） | 调整非负整数额度；低于未释放实领返回 `409 guarantee-quota-below-locked`；成功后同事务重排，响应带 `previous_quota` 与 `replan` |
+| `GET /api/guarantee-allocations`（别名 `/api/guarantee/allocations`） | 全部担保份额流水，可按 `account_id / reservation_id / asset_id / phase=planned\|locked\|released` 过滤 |
+| `GET /api/guarantee/overview` | 账户数、总额度/锁定/承诺/可用合计、担保预约与请求件数、各阶段行数与金额 |
+| `GET /api/reservations[/{id}]` | 每个担保预约新增 `guarantee`：`commitment_state`（`waiting/committed/locked/released/void`）、`total_required_amount/active_guarantee_amount` 与逐件 `required_amount/allowed_account_ids/state/allocated_amount/released_amount/allocations`（含账户、金额、阶段、锁定/释放分钟与原因） |
+
+错误形状沿用统一 `{"error": {"code", "message", "details"}}`。
+
+#### 14.6 可复跑业务样例：单账户独资产预约获承诺 + 部分交回账目核对
+
+```bash
+# 一键跑完整担保 HTTP 示例（进程内真实 HTTP 服务，跑完输出全部断言；默认 8013）
+./scripts/run_guarantee_demo.sh
+# 或直接
+python3 examples/guarantee_http_demo.py --once
+# 保留服务手工 curl（库 data/guarantee_demo.db，端口 8013）
+python3 examples/guarantee_http_demo.py
+# 对接已启动的后端
+python3 examples/guarantee_http_demo.py --base-url http://127.0.0.1:8000 --once
+```
+
+示例固定时间线并带断言，包含题目要求的两个规定情节及完整生命周期：
+
+1. **只能找单个账户出资的预约也获得承诺**：账户 `GA-SOLO`（额度 12）与 `GA-SHARED`（额度 12）。早先接单的 `RES-FLEX`（配组 `SET-G2`=WG04/WG05，每件需 6，允许两账户）与后接单的 `RES-GUAR`（配组 `SET-G3`=WG01/WG02/WG03，需 3/4/5，每件只允许 `GA-SOLO`）在时钟 0 下单；联合担保流把未实领的 `RES-FLEX` 整体重配到 `GA-SHARED=12`，`RES-GUAR` 由 `GA-SOLO` 精确出资 3+4+5=12，两单同时 `confirmed`；账目显示 `GA-SOLO.committed_used=12` 且明细全部属于 `RES-GUAR`。
+2. **部分交回后的账目核对**：班车 `BUS-G`（甲→乙 10→30，容量 5）一次性送齐 5 件；分钟 35/40 两单先后整组实领并逐件锁定（`RES-FLEX→GA-SHARED 12`，`RES-GUAR→GA-SOLO 12`）；分钟 60 `RES-FLEX` 普通整组实还释放 `GA-SHARED`；分钟 80 对 `RES-GUAR` 办遗失登记，WG01 已交回（释放 3，`loss-returned`），WG02/WG03 遗失（继续锁定 4+5）。此时 `GET /api/guarantee-accounts/GA-SOLO` 断言 `quota=12 / locked_used=9 / available_quota=3`，`locked_details` 恰为 WG02=4、WG03=5，`released_details` 含 WG01=3@80。
+3. 随后断言：到结束分钟本身不释放（登记前 locked=12）；WG02 校准到期不释放（仍 9）；额度调到 8 被 `guarantee-quota-below-locked` 拒绝、调到底线 9 成功；脚本在分钟 80 后**真实重启一次 HTTP 服务**验证账目与锁定持久；分钟 90 丙校歧义报告 `RPT-G-CC`（候选 WG02/WG03）不能强制确认且不释放，乙校 `RPT-G-CB`（仅 WG02）加入后形成强制分配（`RPT-G-CB→WG02`、`RPT-G-CC→WG03`），分别确认找回后 WG02 的 4、WG03 的 5 以 `loss-recovered` 释放回原账户 `GA-SOLO`，遗失单办结，最终该账户 `locked_used=0、quota=9、available=9`，三笔释放原因/金额/原账户完整可查。
+
+对应测试见 `tests/test_guarantee.py`（19 个用例：账户校验与额度底线、调额即重排的顺序降级/恢复、担保不足零占用、请求覆盖与账户校验、分摊流与全局重配救单、实物不可行优先、实领锁定不可换账、实领保住其他承诺、校准降格释放未领额度、整组归还单次释放、部分交回+线索/校准/结束分钟不释放+强制认领找回回原账、重启续办、实领/调额竞态与 5 线程重复归还单赢家、求解器单元、HTTP 端到端错误形状）。
+
 ## HTTP API
 
 所有请求/响应均为 JSON。错误形状统一为：
@@ -424,6 +541,10 @@ python3 examples/loss_tracing_http_demo.py --base-url http://127.0.0.1:8000 --on
 | 线索匹配 | `GET /api/loss/matching`，`GET /api/loss/overview` | 全部报告的最大匹配与“每次同一笔”的强制认领 |
 | 拾获报告 | `GET/POST /api/found-reports`，`GET /api/found-reports/{id}` | 每件待辨认实物一张报告 + 非空候选 |
 | 报告撤回/认领 | `POST /api/found-reports/{id}/withdraw`、`/confirm-claim`（别名 `/cancel`、`/claim`） | 撤回线索；按当时匹配重新判定后结清遗失并把实体入拾获校区库存 |
+| 担保账户 | `GET/POST /api/guarantee-accounts`，`GET /api/guarantee-accounts/{id}` | 开设非负整数额度账户；账目含总额度、未释放实领明细、承诺未领与可用额度、释放历史 |
+| 额度调整 | `POST /api/guarantee-accounts/{id}/quota`（别名 `/adjust-quota`） | 调整非负整数额度；低于未释放实领返回 `409 guarantee-quota-below-locked`；成功即同事务重排 |
+| 担保流水/总览 | `GET /api/guarantee-allocations[?account_id=&reservation_id=&asset_id=&phase=]`、`GET /api/guarantee/overview` | 逐笔 `planned/locked/released` 担保份额与账户额度总览 |
+| 担保预约 | `POST /api/reservations` 携带 `guarantees`（逐件正整数额度 + 允许账户，可多账户分担）；`GET /api/reservations[/{id}]` 的 `guarantee` 块 | 承诺需实物周转与联合担保同时可行；实领逐件锁定来源，归还/遗失交回/找回按规则逐笔释放 |
 
 常用查询参数：
 
@@ -596,11 +717,12 @@ weight_lab/
   solver.py             # Fraction 两阶段单纯形、LP 结果与十进制格式化
   evaluation.py         # 测量约束、鲁棒区间、冲突删除过滤
   errors.py             # ServiceError / NotFoundError / ConflictError
-  db.py                 # SQLite schema、连接和事务（含跨校周转全部表）
+  db.py                 # SQLite schema、连接和事务（含跨校周转、遗失追索、担保账户全部表）
   planner.py            # 时间展开路由枚举 + 共享容量 CSP + 接单顺序贪心判定
-  circulation.py        # CirculationMixin：时钟/校区/登记/班车/预约/领还/重保/位置
-  loss.py               # LossMixin：遗失单/遗失项/拾获报告/最大匹配强制认领/找回入库
-  service.py            # 全部原有业务规则、事务、快照、审计、库存（组合 Circulation/Loss Mixin）
+  circulation.py        # CirculationMixin：时钟/校区/登记/班车/预约/领还/重保/位置（含担保联合判定钩子）
+  guarantee.py          # GuaranteeMixin：担保账户/额度账目、整数最大流分配、实领锁定与逐笔释放
+  loss.py               # LossMixin：遗失单/遗失项/拾获报告/最大匹配强制认领/找回入库（含担保释放钩子）
+  service.py            # 全部原有业务规则、事务、快照、审计、库存（组合 Guarantee/Loss/Circulation Mixin）
   api.py                # stdlib HTTP 路由和 JSON 错误处理
   cli.py                # 本地命令行入口
   demo.py               # 可重复教学示例和冲突演示
@@ -608,8 +730,9 @@ weight_lab/
 examples/seed_demo.py   # 原教学示例播种脚本
 examples/cross_campus_http_demo.py  # 跨校班车绕车 + 晚签收接续的可复跑 HTTP 示例
 examples/loss_tracing_http_demo.py  # 遗失部分归还继续周转 + 两校线索强制认领的可复跑 HTTP 示例
-scripts/                # 测试与演示启动脚本（含 run_cross_campus_demo.sh、run_loss_tracing_demo.sh）
-tests/                  # solver、service、HTTP API、跨校周转与遗失追索测试
+examples/guarantee_http_demo.py     # 单账户独资产预约获承诺 + 部分交回账目核对 + 找回回账的可复跑 HTTP 示例
+scripts/                # 测试与演示启动脚本（含 run_cross_campus_demo.sh、run_loss_tracing_demo.sh、run_guarantee_demo.sh）
+tests/                  # solver、service、HTTP API、跨校周转、遗失追索与担保额度测试
 ```
 
 ## 验证
@@ -647,6 +770,15 @@ tests/                  # solver、service、HTTP API、跨校周转与遗失追
 - 同一实体再次遗失生成新遗失项，旧已认领报告不能认领新单；
 - 5 线程并发认领/并发遗失登记各只有一个赢家；中途重启后匹配与办理可继续；旧版数据库位置流水表的幂等迁移。
 
+担保额度测试（`tests/test_guarantee.py`，19 个用例）额外覆盖：
+
+- 账户开设/列表/详情与非负整数校验、重复编号 409、未知账户 404；调额下限只认未释放实领（低于即 `guarantee-quota-below-locked` 且额度不变），成功调额同事务重排并按接单顺序降级/恢复；
+- 担保请求逐件精确覆盖配组、正整数与允许账户校验、未知账户整单回滚；普通预约无 `guarantee` 块且不产生任何分配行；
+- 担保不足时预约 `waiting/guarantee-capacity-conflict`、不占额度也不写计划腿；多账户分摊流的确定性拆分，以及“早先灵活单被全局重配到共享账户、后来单账户独资产预约仍获承诺”的救单形状；实物容量不可行优先于担保判定；
+- 实领逐件锁定来源/金额且之后重排、时钟、调额均不能换账；实领锁住早单后仍保住其他承诺单的份额；校准停用把未领担保单降格并回收 `planned` 额度、恢复后重新保住；
+- 普通整组归还一次性释放且重复归还不二次释放；遗失登记只释放已交回件、结束分钟/校准/拾获线索/错配认领均不释放；强制认领找回才按原账户逐笔释放；
+- 重启后账目与锁定续办；2 线程实领/调额竞态的两种串行结果都满足 `locked+committed<=quota`，5 线程重复归还只有一个赢家且担保只释放一次；求解器单元与 HTTP 端到端（含错误形状与账目核对）。
+
 运行：
 
 ```bash
@@ -655,4 +787,6 @@ python3 -m unittest discover -s tests -v
 python3 examples/cross_campus_http_demo.py --once   # 跨校周转可复跑示例（带断言）
 python3 examples/loss_tracing_http_demo.py --once   # 遗失追索可复跑示例（带断言，含中途重启）
 ./scripts/run_loss_tracing_demo.sh                  # 同上的脚本入口（默认 8012 / data/loss_tracing_demo.db）
+python3 examples/guarantee_http_demo.py --once      # 担保账户/担保预约可复跑示例（带断言，含重启）
+./scripts/run_guarantee_demo.sh                      # 同上的脚本入口（默认 8013 / data/guarantee_demo.db）
 ```

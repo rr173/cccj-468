@@ -36,6 +36,8 @@ _ACTION_POST_SUFFIXES = (
     "/checkout",
     "/return",
     "/checkin",
+    "/quota",
+    "/adjust-quota",
 )
 _ACTION_POST_PATHS = {
     "/api/returns", "/api/clock", "/api/clock/advance", "/api/clock/tick",
@@ -159,6 +161,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "/api/clock", "/api/campuses", "/api/circulation/assets",
                     "/api/circulation/locations", "/api/circulation/overview",
                     "/api/shuttles", "/api/reservations",
+                    "/api/guarantee-accounts", "/api/guarantee-allocations",
+                    "/api/guarantee/overview",
                     "/api/loss-cases", "/api/loss-items", "/api/loss/matching",
                     "/api/loss/overview", "/api/found-reports",
                 ],
@@ -234,6 +238,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
         if path.startswith("/api/reservations/") and len(path.split("/")) == 4:
             return s.get_reservation(path.split("/")[3])
+
+        # ------------------------------------------------------- guarantee ledger
+        if path in ("/api/guarantee-accounts", "/api/guarantees"):
+            return s.list_guarantee_accounts()
+        if path.startswith("/api/guarantee-accounts/") and len(path.split("/")) == 4:
+            return s.get_guarantee_account(path.split("/")[3])
+        if path.startswith("/api/guarantees/"):
+            parts = path.split("/")
+            # /api/guarantees/{id} -> len 4; /api/guarantees/{id}/quota -> len 5 (GET 404)
+            if len(parts) == 4:
+                return s.get_guarantee_account(parts[3])
+        if path in ("/api/guarantee-allocations", "/api/guarantee/allocations"):
+            return s.list_guarantee_allocations(
+                account_id=query.get("account_id", [None])[0],
+                reservation_id=query.get("reservation_id", [None])[0],
+                asset_id=query.get("asset_id", [None])[0],
+                phase=query.get("phase", [None])[0],
+            )
+        if path == "/api/guarantee/overview":
+            return s.guarantee_overview()
 
         # --------------------------------------------------------- loss tracing
         loss_status = query.get("status", [None])[0]
@@ -411,6 +435,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return s.return_reservation(parts[3], data)
         if path == "/api/circulation/replan":
             return s.replan_circulation(reason=data.get("reason") or "http-manual-replan")
+
+        # ------------------------------------------------------- guarantee accounts
+        if path in ("/api/guarantee-accounts", "/api/guarantees"):
+            return s.create_guarantee_account(data)
+        if path.startswith("/api/guarantee-accounts/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[4] in ("quota", "adjust-quota", "adjust"):
+                return s.adjust_guarantee_quota(parts[3], data)
+            if len(parts) == 4:
+                # POST to the account resource itself acts as a quota adjust
+                # for convenience when the body carries {"quota": N}.
+                return s.adjust_guarantee_quota(parts[3], data)
+        if path.startswith("/api/guarantees/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[4] in ("quota", "adjust-quota", "adjust"):
+                return s.adjust_guarantee_quota(parts[3], data)
+            if len(parts) == 4:
+                return s.adjust_guarantee_quota(parts[3], data)
 
         # --------------------------------------------------------- loss tracing
         if path in ("/api/loss-cases", "/api/loss/register"):

@@ -180,6 +180,7 @@ class LossMixin:
             data.get("loss_case_id") or data.get("case_id") or _new_id("LOSS")
         ).strip()
         note = data.get("note")
+        guarantee_release: dict[str, Any] = {}
 
         with self.db.transaction() as conn:
             reservation = conn.execute(
@@ -339,6 +340,16 @@ class LossMixin:
                      now_ts),
                 )
 
+            # Guarantee ledger: only the physically handed-back subset is
+            # released here (back to the accounts that funded those items at
+            # pickup).  The lost subset keeps its locked occupancy until a
+            # confirmed recovery.  This runs before the replan so freed quota
+            # is available to re-committed orders in the same transaction.
+            guarantee_release = self.release_guarantee_for_assets(
+                conn, reservation_id, returned_ids,
+                minute=now_minute, reason="loss-returned", ref=case_id,
+            )
+
             self._audit(conn, "loss-case-registered", "loss-case", case_id, {
                 "reservation_id": reservation_id,
                 "class_id": class_id,
@@ -346,11 +357,13 @@ class LossMixin:
                 "clock_minute": now_minute,
                 "returned_asset_ids": returned_ids,
                 "lost_asset_ids": lost_ids,
+                "guarantee_release": guarantee_release,
             })
             summary = self._replan(conn, reason=f"loss-case-registered:{case_id}")
 
         result = self.get_loss_case(case_id)
         result["replan"] = summary
+        result["guarantee_release"] = guarantee_release
         return result
 
     def _serialize_loss_item(self, conn: Any, row: Any) -> dict[str, Any]:
@@ -1037,6 +1050,16 @@ class LossMixin:
                 )
                 case_closed = True
 
+            # Confirmed recovery is the only event that releases a lost item's
+            # locked guarantee: the shares keep their original account_id, so
+            # the quota returns to the exact account that funded this item at
+            # pickup.  A mere found report / clue never reaches this point.
+            guarantee_release = self.release_guarantee_for_assets(
+                conn, expected["reservation_id"], [expected["asset_id"]],
+                minute=now_minute, reason="loss-recovered",
+                ref=f"{rid}:loss-item-{expected['id']}",
+            )
+
             self._audit(conn, "found-claim-confirmed", "found-report", rid, {
                 "clock_minute": now_minute,
                 "loss_item_id": expected["id"],
@@ -1045,6 +1068,7 @@ class LossMixin:
                 "asset_id": expected["asset_id"],
                 "recovered_campus_id": recovered_campus_id,
                 "loss_case_closed": case_closed,
+                "guarantee_release": guarantee_release,
             })
             summary = self._replan(
                 conn, reason=f"found-claim-confirmed:{rid}:loss-item-{expected['id']}"
@@ -1064,6 +1088,7 @@ class LossMixin:
                 "recovered_at_minute": now_minute,
                 "loss_case_closed": case_closed,
             },
+            "guarantee_release": guarantee_release,
             "loss_case": self.get_loss_case(case_id),
             "matching": self.loss_matching(),
             "replan": summary,

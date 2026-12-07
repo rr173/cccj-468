@@ -24,6 +24,7 @@ from typing import Any, Sequence
 
 from .errors import ConflictError, NotFoundError, ServiceError
 from .evaluation import utc_now
+from .guarantee import solve_guarantee_allocation
 from .planner import (
     InitialState,
     ShuttleInfo,
@@ -672,6 +673,10 @@ class CirculationMixin:
                 details={"missing_asset_ids": missing_circ},
             )
 
+        # Optional guarantee request.  Absent/null => ordinary reservation on
+        # the original flow; a present payload must cover every group item.
+        guarantee_spec = self.parse_guarantee_spec(data, asset_ids)
+
         note = data.get("note")
         with self.db.transaction() as conn:
             now_minute = self._clock_minute(conn)
@@ -685,12 +690,20 @@ class CirculationMixin:
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, ?, ?, ?)
                 """,
                 (rid, str(combination_id), combo["class_id"], campus_id, start, end, seq,
-                 _json_dumps({"requested": True}), utc_now(), now_minute, note),
+                 _json_dumps({"requested": True,
+                              "guaranteed": guarantee_spec is not None}),
+                 utc_now(), now_minute, note),
             )
+            if guarantee_spec is not None:
+                # Unknown accounts raise NotFound and roll back the reservation
+                # insert too, so a malformed guarantee never leaves a booking.
+                self.insert_guarantee_spec(conn, rid, guarantee_spec)
             self._audit(conn, "reservation-requested", "reservation", rid, {
                 "combination_id": combination_id, "class_id": combo["class_id"],
                 "campus_id": campus_id, "start_minute": start, "end_minute": end,
                 "seq": seq, "created_minute": now_minute,
+                "guaranteed": guarantee_spec is not None,
+                "guarantee_items": guarantee_spec or [],
             })
             summary = self._replan(conn, reason=f"reservation-created:{rid}")
         return self.get_reservation(rid)
@@ -999,6 +1012,10 @@ class CirculationMixin:
         else:
             reservation["loss_case"] = None
 
+        # Guarantee commitments / per-item sources and release state.  None
+        # for ordinary reservations that never submitted a guarantee request.
+        reservation["guarantee"] = self._guarantee_reservation_view(conn, reservation["id"])
+
         status = reservation["status"]
         reservation["selected"] = status in ("confirmed", "picked_up")
         reservation["lifecycle"] = status
@@ -1153,6 +1170,11 @@ class CirculationMixin:
                     details={"campus_id": row["campus_id"], "missing_assets": missing},
                 )
 
+            # Whole-set pickup freezes the actual guarantee sources and their
+            # per-item occupied amounts in the same transaction; afterwards
+            # the accounts can no longer be changed for this reservation.
+            guarantee_locked = self.lock_reservation_guarantees(conn, rid, now)
+
             now_ts = utc_now()
             conn.execute(
                 "INSERT INTO reservation_pickups (reservation_id, picked_at_minute, picked_at, note) VALUES (?, ?, ?, ?)",
@@ -1179,10 +1201,13 @@ class CirculationMixin:
             )
             self._audit(conn, "reservation-picked-up", "reservation", rid, {
                 "clock_minute": now, "campus_id": row["campus_id"], "asset_ids": asset_ids,
+                "guarantee_locked": guarantee_locked,
             })
             summary = self._replan(conn, reason=f"reservation-pickup:{rid}")
         result = self.get_reservation(rid)
         result["replan"] = summary
+        if guarantee_locked is not None:
+            result["guarantee_lock"] = guarantee_locked
         return result
 
     def return_reservation(self, reservation_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1249,12 +1274,19 @@ class CirculationMixin:
                      _json_dumps({"reservation_id": rid, "returned_at_minute": now}), now_ts),
                 )
             conn.execute("UPDATE reservations SET status='completed' WHERE id=?", (rid,))
+            # A normal whole-group return releases the whole group's locked
+            # guarantee shares in the same transaction as the handover.
+            guarantee_release = self.release_all_reservation_guarantees(
+                conn, rid, minute=now, reason="whole-return", ref=rid
+            )
             self._audit(conn, "reservation-returned", "reservation", rid, {
                 "clock_minute": now, "campus_id": row["campus_id"], "asset_ids": asset_ids,
+                "guarantee_release": guarantee_release,
             })
             summary = self._replan(conn, reason=f"reservation-return:{rid}")
         result = self.get_reservation(rid)
         result["replan"] = summary
+        result["guarantee_release"] = guarantee_release
         return result
 
     # ------------------------------------------------------------- replanning
@@ -1339,6 +1371,14 @@ class CirculationMixin:
             if r["status"] == "picked_up" and r["id"] not in loss_reservation_ids
         ]
 
+        # Guarantee ledger context: fixed locked (actually picked-up and not
+        # yet released) occupancy plus the per-item funding requests of every
+        # guaranteed reservation.  Planned shares are rebuilt from scratch on
+        # every replan, so un-received sources may always be reconfigured.
+        g_quotas, g_locked_usage, g_requests = self.guarantee_context(conn)
+        g_accepted: list[Any] = []
+        g_assignment: dict[tuple[str, str, str], int] | None = None
+
         selected: list[Any] = []
         decisions: dict[str, dict[str, Any]] = {}
         for reservation in active:
@@ -1350,10 +1390,7 @@ class CirculationMixin:
                 }
                 continue
             outcome = self._solve_for(conn, [*locked, *selected, reservation], shuttles, now)
-            if outcome.feasible:
-                selected.append(reservation)
-                decisions[reservation["id"]] = {"selected": True, "reason": None, "detail": {}}
-            else:
+            if not outcome.feasible:
                 detail: dict[str, Any] = {}
                 if outcome.blocked_assets:
                     detail["blocked_assets"] = outcome.blocked_assets
@@ -1366,6 +1403,31 @@ class CirculationMixin:
                     "reason": outcome.failure or "infeasible",
                     "detail": detail,
                 }
+                continue
+
+            guarantee_items = g_requests.get(reservation["id"])
+            if guarantee_items is not None:
+                # Simultaneous guarantee for every accepted guaranteed order
+                # plus this candidate.  Solving the whole set (rather than
+                # greedy per order) lets earlier un-picked shares be moved so
+                # a later single-account order can still be committed.
+                trial = [
+                    (r["id"], g_requests[r["id"]]) for r in g_accepted
+                ] + [(reservation["id"], guarantee_items)]
+                assignment, g_diag = solve_guarantee_allocation(
+                    quotas=g_quotas, locked_usage=g_locked_usage, requests=trial
+                )
+                if assignment is None:
+                    decisions[reservation["id"]] = {
+                        "selected": False,
+                        "reason": "guarantee-capacity-conflict",
+                        "detail": {"guarantee": g_diag},
+                    }
+                    continue
+                g_accepted.append(reservation)
+                g_assignment = assignment
+            selected.append(reservation)
+            decisions[reservation["id"]] = {"selected": True, "reason": None, "detail": {}}
 
         final_outcome = self._solve_for(conn, [*locked, *selected], shuttles, now)
 
@@ -1394,6 +1456,20 @@ class CirculationMixin:
                 )
                 leg_count += 1
 
+        # Rebuild reconfigurable guarantee commitments for the selected
+        # guaranteed orders.  Locked rows of picked-up reservations are never
+        # touched here; stale planned shares of demoted/cancelled/expired
+        # orders are removed by the DELETE inside this helper.
+        guarantee_allocation_count = self.replace_planned_allocations(
+            conn, g_assignment, now
+        )
+        guaranteed_selected_ids = [r["id"] for r in g_accepted]
+        guarantee_waiting_ids = [
+            r["id"] for r in active
+            if r["id"] in g_requests and decisions[r["id"]]["reason"]
+            == "guarantee-capacity-conflict"
+        ]
+
         selected_ids = {r["id"] for r in selected}
         waiting_ids: list[str] = []
         for reservation in active:
@@ -1420,6 +1496,9 @@ class CirculationMixin:
             "expired_count": expired_count,
             "plan_leg_count": leg_count,
             "final_feasible": final_outcome.feasible,
+            "guaranteed_selected_reservation_ids": guaranteed_selected_ids,
+            "guarantee_waiting_reservation_ids": guarantee_waiting_ids,
+            "planned_guarantee_allocation_count": guarantee_allocation_count,
         })
         return {
             "clock_minute": now,
@@ -1429,6 +1508,9 @@ class CirculationMixin:
             "expired_reservation_count": expired_count,
             "plan_leg_count": leg_count,
             "feasible": final_outcome.feasible,
+            "guaranteed_selected_reservation_ids": guaranteed_selected_ids,
+            "guarantee_waiting_reservation_ids": guarantee_waiting_ids,
+            "planned_guarantee_allocation_count": guarantee_allocation_count,
         }
 
     # -------------------------------------------------------------- overview

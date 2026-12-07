@@ -10,6 +10,7 @@ from typing import Any, Iterable, Sequence
 from .db import Database
 from .errors import ConflictError, NotFoundError, ServiceError
 from .circulation import CirculationMixin
+from .guarantee import GuaranteeMixin
 from .loss import LossMixin
 from .evaluation import evaluate_selection, utc_now
 from .solver import as_fraction, decimal_text
@@ -23,7 +24,7 @@ def _json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-class LabService(LossMixin, CirculationMixin):
+class LabService(GuaranteeMixin, LossMixin, CirculationMixin):
     def __init__(self, database: str | Database = "weight_lab.db") -> None:
         self.db = database if isinstance(database, Database) else Database(database)
         self.db.initialize()

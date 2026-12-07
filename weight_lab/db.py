@@ -473,6 +473,90 @@ CREATE TABLE IF NOT EXISTS found_report_candidates (
 CREATE INDEX IF NOT EXISTS idx_frc_loss_item ON found_report_candidates(loss_item_id);
 CREATE INDEX IF NOT EXISTS idx_frc_reservation_asset
     ON found_report_candidates(reservation_id, asset_id);
+
+-- ======================================================================
+-- Guarantee accounts (担保账户) and per-item guarantee commitments
+-- ======================================================================
+
+-- Schools open guarantee accounts with a non-negative integer credit line.
+-- At any moment an account's occupancy is:
+--   SUM(locked allocations not yet released) + SUM(planned commitments)
+-- and must never exceed quota, regardless of reservation time windows.
+CREATE TABLE IF NOT EXISTS guarantee_accounts (
+    account_id           TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    quota                INTEGER NOT NULL CHECK (quota >= 0),
+    created_at_minute    INTEGER NOT NULL CHECK (created_at_minute >= 0),
+    created_at           TEXT NOT NULL,
+    updated_at_minute    INTEGER NOT NULL CHECK (updated_at_minute >= 0),
+    updated_at           TEXT NOT NULL,
+    note                 TEXT
+);
+
+-- One required guarantee line per combination item of a guaranteed
+-- reservation: the keeper submits a positive integer amount that must be
+-- funded for that single physical weight.
+CREATE TABLE IF NOT EXISTS reservation_guarantee_items (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id     TEXT NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+    asset_id           TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    required_amount    INTEGER NOT NULL CHECK (required_amount > 0),
+    position           INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (reservation_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rgi_reservation
+    ON reservation_guarantee_items(reservation_id);
+
+-- Accounts allowed to fund a given item; an item may be split across several
+-- of them by the replanner's deterministic allocation.
+CREATE TABLE IF NOT EXISTS reservation_guarantee_accounts (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_item_id       INTEGER NOT NULL
+                          REFERENCES reservation_guarantee_items(id) ON DELETE CASCADE,
+    account_id            TEXT NOT NULL REFERENCES guarantee_accounts(account_id) ON DELETE RESTRICT,
+    position              INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (request_item_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rga_account ON reservation_guarantee_accounts(account_id);
+CREATE INDEX IF NOT EXISTS idx_rga_item ON reservation_guarantee_accounts(request_item_id);
+
+-- Materialized funding shares.  A row moves planned -> locked (whole-set
+-- pickup freezes the actual sources and amounts, no account switch) ->
+-- released (whole return, the returned subset of a loss case, or confirmed
+-- recovery of a lost item back to its original account).
+-- At most one active-or-historical share per reservation/item/account:
+-- reconfiguration deletes planned rows and re-inserts them inside the
+-- replan transaction; locked rows transition in place.
+CREATE TABLE IF NOT EXISTS guarantee_allocations (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id       TEXT NOT NULL REFERENCES reservations(id) ON DELETE RESTRICT,
+    asset_id             TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    account_id           TEXT NOT NULL REFERENCES guarantee_accounts(account_id) ON DELETE RESTRICT,
+    amount               INTEGER NOT NULL CHECK (amount > 0),
+    phase                TEXT NOT NULL
+                         CHECK (phase IN ('planned', 'locked', 'released')),
+    created_at_minute    INTEGER NOT NULL CHECK (created_at_minute >= 0),
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    locked_at_minute     INTEGER,
+    released_at_minute   INTEGER,
+    release_reason       TEXT
+                         CHECK (release_reason IS NULL
+                                OR release_reason IN ('whole-return', 'loss-returned',
+                                                      'loss-recovered')),
+    release_ref          TEXT,
+    UNIQUE (reservation_id, asset_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ga_account_phase
+    ON guarantee_allocations(account_id, phase);
+CREATE INDEX IF NOT EXISTS idx_ga_reservation
+    ON guarantee_allocations(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_ga_asset
+    ON guarantee_allocations(asset_id);
+CREATE INDEX IF NOT EXISTS idx_ga_phase ON guarantee_allocations(phase);
 """
 
 
